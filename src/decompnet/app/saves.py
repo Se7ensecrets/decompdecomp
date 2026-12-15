@@ -29,6 +29,7 @@ from pathlib import Path
 from .. import compiler, consoles, toolchains
 from ..hostenv import NO_WINDOW, stop_process_tree
 from ..network import CLAIM_ORDERS, NetworkError
+from ..project import match_compiler_of
 from ..scoring import percent_text
 from . import save_readme
 
@@ -340,8 +341,12 @@ def _manifest_from_rows(net, proj, cfg: dict, rows, folder: Path) -> tuple[dict,
     functions = {}
     for r in rows:
         if r["status"] == "matched" and r["has_matched"]:
-            functions[r["name"]] = {"vram": r["vram"], "matched_by": names.get(r["matched_agent_id"], ""),
-                                    "readable": bool(r["readable"])}
+            entry = {"vram": r["vram"], "matched_by": names.get(r["matched_agent_id"], ""),
+                     "readable": bool(r["readable"])}
+            if (recorded := match_compiler_of(r)) is not None:
+                # the compiler the match was built with: restore re-judges it there (the project's needn't reproduce it)
+                entry["compiler"] = recorded
+            functions[r["name"]] = entry
         elif r["has_best"] and r["best_score"] is not None:
             functions[r["name"]] = {"vram": r["vram"], "best_score": r["best_score"],
                                     "best_by": names.get(r["best_agent_id"], "")}
@@ -845,8 +850,18 @@ def _judge_saved(net, slug: str, folder: Path, manifest: dict, by_name: dict, sa
             continue
         credit, _ = net.local_agent((info.get("matched_by") or info.get("best_by") or "restored"))
         agent, _ = net.local_agent("progress-judge")
+        saved_compiler = info.get("compiler") if kind == "src" else None
         try:
-            result = net.attempt(agent, name, text, slug)
+            if saved_compiler:
+                # the match was built by the compiler its record names: judge it there (today's needn't reproduce
+                # it); one uninstalled since must not lose the saved work to a missing pack
+                try:
+                    result = net.attempt(agent, name, text, slug, compiler=saved_compiler)
+                except toolchains.ToolchainError as e:
+                    log(f"{name}: its saved compiler isn't installed ({e}); trying the project's")
+                    result = net.attempt(agent, name, text, slug)
+            else:
+                result = net.attempt(agent, name, text, slug)
         except (NetworkError, toolchains.ToolchainError) as e:
             # A compiler that isn't here (an unknown one can never be installed) must not stop the other saved work
             # from coming back; the function stays open for when the user picks one (#118).

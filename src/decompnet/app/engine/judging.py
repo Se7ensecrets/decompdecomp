@@ -138,11 +138,12 @@ class JudgeMixin:
                 return
             time.sleep(0.2)
 
-    def attempt(self, agent: Agent, function: str, source: str, project: str | None = None) -> dict:
+    def attempt(self, agent: Agent, function: str, source: str, project: str | None = None,
+                compiler: dict | None = None) -> dict:
         fn = self._function(function, project)
         slug = self.store.one("SELECT slug FROM projects WHERE id=?", fn["project_id"])["slug"]
         with self.progress.judging(slug):
-            return self._attempt(agent, function, source, project)
+            return self._attempt(agent, function, source, project, compiler)
 
     def _record(self, fn, *args, **kwargs):
         slug = self.store.one("SELECT slug FROM projects WHERE id=?", fn["project_id"])["slug"]
@@ -154,7 +155,8 @@ class JudgeMixin:
             self.progress.check_result()
             return super()._record(fn, *args, **kwargs)
 
-    def _attempt(self, agent: Agent, function: str, source: str, project: str | None = None) -> dict:
+    def _attempt(self, agent: Agent, function: str, source: str, project: str | None = None,
+                 compiler: dict | None = None) -> dict:
         self._yield_autopilot(function, project)
         if (over := self._over_compile_limit(agent, function, project)):
             return {"text": over, "score": None, "matched": False}
@@ -162,7 +164,7 @@ class JudgeMixin:
             return self.forks.attempt(agent, fork, function, source)
         link = self._link(project)
         before = self._function(function, project)["best_score"] if link else None
-        res = super().attempt(agent, function, source, project)
+        res = super().attempt(agent, function, source, project, compiler)
         if link is None or res["score"] is None:
             return res
         name = self._function(function, project)["name"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,22 @@ def compiler_for(cfg: dict, vram: int | None) -> dict:
         if vram is not None and r["start"] <= vram < r["end"]:
             return {**cfg["compiler"], "toolchain": r["toolchain"], "flags": r["flags"]}
     return cfg["compiler"]
+
+
+def match_compiler_of(fn) -> dict | None:
+    """The compiler a matched function's C was built with when it matched, from its row's meta: what regression_test
+    re-validates the match with. A project's compiler can change under an old match (the default moves, ranges come
+    and go), and then only the compiler that produced the match reproduces its bytes — validating the match with
+    today's compiler would reject edits that are fine (a PS2 game whose default moved twice froze its header: every
+    edit was rejected because hundreds of old matches no longer validated). None: the match predates the record (or a
+    fork's build made it, which no single entry describes) — callers fall back to the compiler the function's address
+    builds with today."""
+    try:
+        meta = json.loads(fn["meta"] or "{}")
+    except ValueError:
+        return None
+    recorded = meta.get("match_compiler") if isinstance(meta, dict) else None
+    return recorded if isinstance(recorded, dict) and recorded else None
 
 
 def unknown_compiler_message(toolchain: str) -> str:

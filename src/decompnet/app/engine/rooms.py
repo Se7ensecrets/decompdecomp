@@ -261,6 +261,21 @@ class RoomMixin:
                 # Overlays share the address: the host says which of them it named by its unit (layout_symbols). An
                 # older host doesn't, and renaming the address would rename all of them.
                 at = [row for row in at if sym.get("unit") is not None and row["unit"] == sym["unit"]]
+            if not at:
+                # A data symbol: no function sits at its address, so the save's name goes back as it is — over the
+                # import's placeholder for that address (a D_...-style auto name), never over a name chosen here
+                # since, and never twice (a restore run twice, or a name the layout already gave something else).
+                with self.store.tx() as db:
+                    here = [r["name"] for r in db.execute("SELECT name FROM symbols WHERE project_id=? AND address=?",
+                                                          (pid, sym["address"])).fetchall()]
+                    taken = db.execute("SELECT 1 FROM symbols WHERE project_id=? AND name=?",
+                                       (pid, sym["name"])).fetchone()
+                    if not taken and all(AUTO_NAME.fullmatch(n) for n in here):
+                        db.execute("DELETE FROM symbols WHERE project_id=? AND address=?", (pid, sym["address"]))
+                        db.execute("INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
+                                   (pid, sym["name"], sym["address"], sym["size"], sym["kind"]))
+                        self._syms.pop(pid, None)
+                continue
             if len(at) != 1 or at[0]["name"] == sym["name"]:
                 continue
             row = at[0]
