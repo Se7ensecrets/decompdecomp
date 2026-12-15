@@ -1408,7 +1408,7 @@ class Network:
         """The compiler a compile of `fn` builds with right now (the record a match leaves): the project's for its
         address, or None where no entry describes the build (a fork's does its own)."""
         row = self.store.one("SELECT config FROM projects WHERE id=?", fn["project_id"])
-        if row is None or "compiler" not in json.loads(row["config"] or "{}"):
+        if row is None or not isinstance(json.loads(row["config"] or "{}").get("compiler"), dict):
             return None
         return {k: v for k, v in self._compiler_entry({"config": row["config"]}, fn).items() if k != "timeout"}
 
