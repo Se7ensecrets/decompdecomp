@@ -22,6 +22,26 @@ def test_compiler_family_groups_registered_builds():
         assert toolchains.compiler_family(compiler) == 'msvc'
     for compiler in ('DS/9.0.0', 'GC/1.3.2', 'WII/1.5'):
         assert toolchains.compiler_family(compiler) == 'metrowerks'
+    assert toolchains.compiler_family('mwcps2-3.0b52') == 'metrowerks'
+
+
+def test_the_code_warrior_ps2_3_0_pack_builds_a_stub(tmp_path):
+    """CodeWarrior's 2003 3.0 builds (b38, b50 and b52 compile alike; toolchains.toml pins b52): the installed pack's
+    archive is the one its pin names, and a stub function compiles to a MIPSEL object through it. Skipped where the
+    proprietary pack isn't installed."""
+    from decompnet.compiler import compile_source
+    from decompnet.elfobj import extract_function
+    from decompnet.project import compiler_config
+
+    if toolchains.installed("mwcps2-3.0b52") is None or toolchains.installed("wibo") is None:
+        pytest.skip("needs CodeWarrior for PS2 3.0 (proprietary) and wibo")
+    manifest = toolchains.installed("mwcps2-3.0b52")
+    assert manifest["parts"][0]["sha256"] == toolchains.get("mwcps2-3.0b52").parts[0]["sha256"]
+    cfg = compiler_config(tmp_path, {"compiler": {"toolchain": "mwcps2-3.0b52",
+                                                  "flags": ["-O2", "-sdatathreshold", "8"]}})
+    result = compile_source(cfg, "", "int probe(int a) { return a + 1; }", trusted=True)
+    assert result.ok and result.obj, result.log
+    assert extract_function(result.obj, "probe").code
 
 # Archives _extract opens with a third-party module rather than the standard library.
 _EXTERNAL_EXTRACTORS = {".zst": "zstandard"}

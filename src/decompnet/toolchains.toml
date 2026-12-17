@@ -354,6 +354,23 @@ url = "https://github.com/decompme/compilers/releases/download/compilers/mwcps2-
 sha256 = "d021f7d02ab63da770c13dc246637276141321ca08221ee2333a7acadf82482b"
 platforms = ["linux-x86_64", "macos-x86_64", "macos-arm64"]
 
+["mwcps2-3.0b52"]
+cplusplus = true
+name = "CodeWarrior for PS2 3.0 (b52, 030722)"
+family = "metrowerks"
+platform = "PS2"
+arch = "mipsel"
+license = "proprietary"
+source = "decompme/compilers release 'compilers'"
+description = "Metrowerks' PS2 compiler, the 2003 3.0 builds (b38, b50 and b52 compile alike): regions of late games whose shape is 2.3.3's but whose idioms are 3.0.x's. Proprietary; a Windows program, run through wibo."
+requires = ["wibo"]
+cmd = ["{tc:wibo}/wibo", "{tc}/mwccps2.exe", "-c", "{flags}", "-nostdinc", "-gccinc", "-stderr", "-I{include}", "{src}", "-o", "{obj}"]
+flags = ["-O2"]
+[["mwcps2-3.0b52".parts]]
+url = "https://github.com/decompme/compilers/releases/download/compilers/mwcps2-3.0b52-030722.tar.gz"
+sha256 = "5c2f5f96c0a360cc6d4fc866226768f7ab9b290777bcd5cadeeba030b1d596a5"
+platforms = ["linux-x86_64", "macos-x86_64", "macos-arm64"]
+
 # PlayStation Portable. Every CodeWarrior build below writes the same note into what it compiles ("MW MIPS C Compiler
 # (3.0.0)"): only its code tells them apart. They build at -O3: a PSP game with debug symbols matches there, and -O2
 # leaves the delay slot of every return empty, which its code never does.

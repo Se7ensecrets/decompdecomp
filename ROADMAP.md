@@ -965,9 +965,12 @@ behaves the game's way is pinned:
   address-temp register ($at where the app's compilers use a data register): ten spellings, one shape.
 - **CodeWarrior block placement.** A standalone one-path guard demotes its body to a cold block behind a
   branch-likely where the game keeps it inline; source-level control flow can't pin the layout (the front end
-  restructures even explicit gotos).
+  restructures even explicit gotos). Re-opened for 3.0 regions: the 2003 builds (b38, b50 and b52 compile alike)
+  keep the guard inline where 3.0.1 demotes it, and `mwcps2-3.0b52` pins one (a game's saved sources byte-match
+  there).
 - **Branch-likely canonicalization.** The game's CW keeps selects branchy and its guards plain; the app's builds
-  fold them to branch-likely (or the reverse under GCC), whichever spelling the source takes.
+  fold them to branch-likely (or the reverse under GCC), whichever spelling the source takes. The 2003 3.0 builds
+  fold differently from 3.0.1: `mwcps2-3.0b52` re-opens this for a game whose regions are 3.0's.
 - **The judge's repeat answers.** A recompiled source that scores the same as an earlier one is a real compile, not
   a served cache (the repeat cache keys on the normalized source); when an agent reads "no effect on the score" the
   honest next step is a different kind of change, not a cache bust.

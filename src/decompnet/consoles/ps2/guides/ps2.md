@@ -31,6 +31,9 @@ you as a task, with a note: match it, then try_compiler it with the range's comp
 not the other is the answer either way.
 - CodeWarrior: small data is `-sdatathreshold 8`, not `-G8`; it gives each function its own section and
   loves `lui`/`addiu` pairs over `$gp` when the threshold is 0.
+- CodeWarrior regions that show 2.3.3's shape with 3.0.x's idioms are the 2003 3.0 builds (b38, b50 and b52
+  compile alike): try_compiler them with `mwcps2-3.0b52` before calling them a wall. A game can mix 3.0 and
+  3.0.1 regions: the range decides, not the game.
 - EE-GCC 3.2 loads a switch's jump table with `addiu %lo(jtbl)` then `lw 0(reg)`; 2.9x/2.96 use
   `lw %lo(jtbl)(reg)`. That alone tells the two apart. C++ is common: old GCC 2.9x mangling (`update__7CPlayerf`) and vtable thunks.
 Games started from scratch take C++ too: source that doesn't compile as C is compiled as C++, and its names are given
@@ -58,8 +61,11 @@ function with the diagnosis in its notes, and spend no compiles on it:
 - **`lui $at` literal globals** — a single-use constant-address load whose only difference is the address-temp
   register: ten spellings, one shape.
 - **CodeWarrior block placement** — a standalone one-path guard demotes its body to a cold block behind a
-  branch-likely where the game keeps it inline; gotos don't pin the layout.
+  branch-likely where the game keeps it inline; gotos don't pin the layout. Where a game's CodeWarrior is the
+  2003 3.0 builds rather than 3.0.1, `mwcps2-3.0b52` keeps the guard inline: try it before spending compiles on
+  the wall.
 - **Branch-likely canonicalization** — the game's build keeps selects branchy and guards plain; the app's compilers
-  fold them (or the reverse), whichever spelling the source takes.
+  fold them (or the reverse), whichever spelling the source takes. The 2003 3.0 builds (`mwcps2-3.0b52`) fold
+  differently from 3.0.1: a region that keeps selects branchy under 3.0.1 can match under 3.0.
 - **Same score with a different source** — that's a real compile scoring the same, not a served cache: make a
   different kind of change.
