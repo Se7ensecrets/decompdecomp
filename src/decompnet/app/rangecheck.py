@@ -347,12 +347,27 @@ class RangeChecks:
         left, right = walk(range(o - 1, -1, -1)), walk(range(o + 1, len(rows)))
         status, start, end, nxt = evaluate(left, first, right)
         c["evidence"] = evidence
+        bounded = []
         if status == "confirmed":  # replicated: the suggested ranges stand, cut back only where a neighbour refutes them
             start, end = min([start] + [a for a, _ in c["spans"]]), max([end] + [b for _, b in c["spans"]])
             start = max([start] + [s.end for s in left if s.verdict == "refuted"])
             end = min([end] + [s.vram for s in right if s.verdict == "refuted"])
+            # widening stops at a function that already matches with today's compiler: applying the range there
+            # changes its compiler, and "its C matched with the range's compiler too" (a neutral verdict, as the
+            # judge measured it, or evidence from before it matched) is not enough to move matched work — check
+            # #450 confirmed a span over a matched function that then wouldn't match the range's compiler any
+            # more, and the range sat unappliable for needing narrowing
+            for r in rows:
+                if r["status"] != "matched" or any(r["vram"] < b and r["vram"] + r["size"] > a for a, b in c["spans"]):
+                    continue  # inside the spans the agent filed: their filing, the apply's regression judges it
+                if r["vram"] + r["size"] <= min(a for a, _ in c["spans"]) and r["vram"] + r["size"] > start:
+                    start = r["vram"] + r["size"]
+                    bounded.append(r["name"])
+                elif r["vram"] >= max(b for _, b in c["spans"]) and r["vram"] < end:
+                    end = r["vram"]
+                    bounded.append(r["name"])
         if status != "checking":
-            return self._finish(proj, c, rows, status, start, end, evidence)
+            return self._finish(proj, c, rows, status, start, end, evidence, bounded=bounded)
         self._task(proj, c, nxt, rows, at)
 
     # ------------------------------------------------------------------ verdicts and tasks
@@ -387,18 +402,21 @@ class RangeChecks:
                 f"compiler confirms the range; matching with the project's compiler only shows it was a quirk. "
                 f"Either answer helps.")
 
-    def _finish(self, proj, c: dict, rows, status: str, start: int, end: int, evidence: dict, why: str = "") -> None:
+    def _finish(self, proj, c: dict, rows, status: str, start: int, end: int, evidence: dict, why: str = "",
+                bounded: list[str] | None = None) -> None:
         c["status"], c["range"], c["evidence"] = status, [start, end], evidence
         short = self.net._short((c["toolchain"], tuple(c["flags"])))
         agent, _ = self.net.local_agent("autopilot")
         confirmed = sum(v == "confirmed" for v in evidence.values()) + (c["origin"] is not None)
+        stops = (f" It stops at {', '.join(bounded)}: matched, and widening over it would change its compiler."
+                 if bounded else "")
         if c.get("audit"):
             text = (f"confirmed by {confirmed} functions" if status == "confirmed" else
                     f"looks like a quirk ({why or 'the functions on both sides are built by the game’s compiler'}): "
                     f"the user can remove the range")
             self._save(proj, c, text)
         elif status == "confirmed":
-            text = f"confirmed by {confirmed} functions: 0x{start:X}-0x{end:X} is built by {short}"
+            text = (f"confirmed by {confirmed} functions: 0x{start:X}-0x{end:X} is built by {short}" + stops)
             applied = ""
             if self.net.auto_adjusts(proj):
                 try:

@@ -419,3 +419,25 @@ def test_auto_adjust_is_a_setting_of_each_project(tmp_path):
     assert net.auto_adjusts(net._project("rr5")) and net.auto_adjusts(net._project("gta"))
     net.set_auto_adjust("rr5", False)
     assert not net.auto_adjusts(net._project("rr5")) and net.auto_adjusts(net._project("gta"))
+
+
+def test_widening_stops_at_a_function_that_already_matches():
+    """#450: the confirmed extent covered a matched function (its C matched with the range's compiler too, as the
+    judge measured it, or the evidence predates its match), and the range sat unappliable for needing narrowing:
+    applying it would have changed the matched function's compiler."""
+    rows = functions(9)
+    rows[6].update(status="matched", matched_source="f6")  # f6 sits between f5 and f7, matched with today's compiler
+    net = FakeNet(rows, {"f4": {CW[0]}, "f5": {CW[0]}, "f6": {CW[0], GCC[0]}, "f7": {CW[0]}})
+    _, check = start(net)
+    assert check["status"] == "confirmed"
+    assert check["range"] == [0x100200, 0x100300]  # f5's extent, not past it onto the matched f6 (nor over it to f7)
+    assert "stops at f6" in check["said"]
+    assert net.applied == [([[0x100200, 0x100300]], CW[0])]
+
+
+def test_widening_still_covers_open_functions_between_confirmed_ones():
+    net = FakeNet(functions(9), {"f4": {CW[0]}, "f5": {CW[0]}, "f6": {CW[0], GCC[0]}, "f7": {CW[0]}})
+    _, check = start(net)
+    assert check["status"] == "confirmed"
+    assert check["range"] == [0x100200, 0x1003D0]  # f6 open and matching with both: the range covers what's between
+    assert "stops at" not in check["said"]
