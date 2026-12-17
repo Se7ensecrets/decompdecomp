@@ -44,3 +44,22 @@ Small data is `$gp`-relative (-G8 typical), so declare externs with their real s
 
 Libraries: Sony's libgraph, libdma, libpad, libcdvd, libkernl, libsd and libvu0 are linked as
 libraries; their prototypes are in the project's headers.
+
+## The walls no source spelling reaches
+
+Six differences live in the pinned compilers, not in what C says. Measured on real games; recognize one, release the
+function with the diagnosis in its notes, and spend no compiles on it:
+
+- **Interprocedural register liveness** — the game's build keeps argument temporaries live across calls
+  (whole-program behavior). Compiling every definition of the family in one source (try_compiler takes it) changes
+  nothing, and this CodeWarrior takes no `-ipa`.
+- **`movn`/`movz` selects** — the game keeps a signed-mod-style select as a conditional move feeding the shift;
+  every C spelling compiles to `bltz`/`bgez` branches instead.
+- **`lui $at` literal globals** — a single-use constant-address load whose only difference is the address-temp
+  register: ten spellings, one shape.
+- **CodeWarrior block placement** — a standalone one-path guard demotes its body to a cold block behind a
+  branch-likely where the game keeps it inline; gotos don't pin the layout.
+- **Branch-likely canonicalization** — the game's build keeps selects branchy and guards plain; the app's compilers
+  fold them (or the reverse), whichever spelling the source takes.
+- **Same score with a different source** — that's a real compile scoring the same, not a served cache: make a
+  different kind of change.

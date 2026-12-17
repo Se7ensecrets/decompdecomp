@@ -949,6 +949,29 @@ The TUI only reads. Next, in rough order: a function's source, assembly and diff
 agents; setup and import ([docs/TUI.md](docs/TUI.md#roadmap) has the list). A paired browser stays paired until the
 app stops: a list of the paired browsers, with a way to end one, would suit a server several people log in to.
 
+### The compiled-code walls (the pinned compilers' own, not the app's)
+
+Six walls a PS2 game's crew measured where no source spelling reaches the game's bytes, because the difference is in
+the pinned compiler, not in what C says. The app reports them honestly (the guides name them; the judge's score line
+says which compiler and flags it built with) and no agent should probe them. Each re-opens when a toolchain that
+behaves the game's way is pinned:
+
+- **Interprocedural t-register liveness.** The game's build keeps argument temporaries live across calls
+  (whole-program behavior): compiling every definition of a family in one translation unit — so CodeWarrior's
+  interprocedural analysis sees the callees — reproduces nothing, and `-ipa` is not an option its driver takes.
+- **movn/movz canonicalization.** The game keeps a two-armed select as a conditional move feeding a shift; GCC 2.96
+  canonicalizes every C spelling of it into `bltz`/`bgez` branches, proven shape-invariant across spellings.
+- **`lui $at` address materialization.** A single-use constant-address load whose only difference is the
+  address-temp register ($at where the app's compilers use a data register): ten spellings, one shape.
+- **CodeWarrior block placement.** A standalone one-path guard demotes its body to a cold block behind a
+  branch-likely where the game keeps it inline; source-level control flow can't pin the layout (the front end
+  restructures even explicit gotos).
+- **Branch-likely canonicalization.** The game's CW keeps selects branchy and its guards plain; the app's builds
+  fold them to branch-likely (or the reverse under GCC), whichever spelling the source takes.
+- **The judge's repeat answers.** A recompiled source that scores the same as an earlier one is a real compile, not
+  a served cache (the repeat cache keys on the normalized source); when an agent reads "no effect on the score" the
+  honest next step is a different kind of change, not a cache bust.
+
 ## Later
 
 - **Unpairing one browser under `decomp serve`.** A paired browser's session lasts until the app stops; there's
