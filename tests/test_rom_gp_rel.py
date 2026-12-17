@@ -7,10 +7,11 @@ at 78.3% for rounds. The target now records the address the instruction itself n
 and `canonical_target`'s automatic-name fallback spells it the way the candidate's extern resolves.
 """
 
+import json
 import struct
 from pathlib import Path
 
-from decompnet import scoring
+from decompnet import consoles, scoring
 from decompnet.arch import mips
 from decompnet.elfobj import FunctionObj, Reloc
 from decompnet.rom import match
@@ -55,3 +56,22 @@ def test_a_annotated_gp_reference_is_not_recorded_twice():
 def test_a_game_without_gp_records_nothing():
     target = match.target_from_split(_function(LBU_GP), lambda name: None, big_endian=False, gp=0)
     assert target.relocs == []
+
+
+def test_a_row_stored_before_the_recording_still_names_its_gp_addresses():
+    """A project imported before the app read $gp-relative addresses off the code has no reloc on its stored rows:
+    reading the row back must synthesize them from the instruction, or the target still shows the bare number the
+    candidate's %gp_rel reference disagrees with (a PS2 crew's retest of the twin pair stayed at 78.3%)."""
+    row = {"name": "f", "vram": 0x100000, "target": struct.pack("<II", LBU_GP, SB_GP), "relocs": "[]"}
+    target = consoles.get("ps2").target_from_row(row, {"big_endian": False, "gp": GP})
+    assert target.relocs == [(0, mips.R_MIPS_GPREL16, FLAG), (4, mips.R_MIPS_GPREL16, FLAG)]
+    insns = scoring.disassemble(match.canonical_target(target, SymbolTable()))
+    assert insns[0].text == "lbu $v1, %gp_rel(D_00554B14)($gp)"
+    assert insns[1].text == "sb $v1, %gp_rel(D_00554B14)($gp)"
+
+
+def test_a_row_that_already_records_the_reference_is_not_changed():
+    row = {"name": "f", "vram": 0x100000, "target": struct.pack("<I", LBU_GP),
+           "relocs": json.dumps([[0, mips.R_MIPS_GPREL16, FLAG]])}
+    target = consoles.get("ps2").target_from_row(row, {"big_endian": False, "gp": GP})
+    assert target.relocs == [(0, mips.R_MIPS_GPREL16, FLAG)]

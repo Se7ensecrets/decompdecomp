@@ -95,6 +95,23 @@ def _patch(word: int, rtype: int, address: int, gp: int = 0) -> int:
 
 # ----------------------------------------------------------------------------------- target
 
+def missing_gp_relocs(code: bytes, big_endian: bool, gp: int, have: set[int]) -> list[tuple[int, int, int]]:
+    """(offset, R_MIPS_GPREL16, address) for every $gp-relative load or store that no relocation records yet: the
+    address is $gp plus the signed offset the instruction itself carries. A small-data reference the splitter
+    couldn't symbolize shows as a bare number, and the diff must name it on both sides — the candidate's own
+    %gp_rel reference renders symbolically, and an unnamed target row read as the raw number scored an operand
+    difference for bytes that matched (a PS2 crew's eight flag-leaf twins sat at 78.3% on this alone). Stored rows
+    from a project imported before that recording existed need it at read time (target_from_row), not only at
+    split time."""
+    order = "big" if big_endian else "little"
+    out = []
+    for at in range(0, len(code) - 3, 4):
+        word = int.from_bytes(code[at:at + 4], order)
+        if word >> 26 in _WIDTH and (word >> 21) & 0x1F == 28 and at not in have:
+            out.append((at, R_MIPS_GPREL16, (gp + mips.signed_immediate(word & 0xFFFF)) & 0xFFFFFFFF))
+    return out
+
+
 def target_from_split(fn: RomFunction, resolve: Callable[[str], int | None], big_endian: bool = True,
                       gp: int = 0) -> RomTarget:
     """The function's bytes from the ROM plus the address behind every annotated reference."""
@@ -119,14 +136,8 @@ def target_from_split(fn: RomFunction, resolve: Callable[[str], int | None], big
                 if addr is None:
                     addr = ((ln.vram + 4) & 0xF0000000) | ((ln.word & 0x03FFFFFF) << 2)
             relocs.append((off, R_MIPS_26, addr))
-        elif gp and ln.word >> 26 in _WIDTH and (ln.word >> 21) & 0x1F == 28 \
-                and all(r[0] != off for r in relocs):
-            # a $gp-relative load or store the splitter shows as a bare number (it couldn't symbolize the small-data
-            # address): the address is $gp plus the signed offset, and the diff needs it named on both sides — the
-            # candidate's own %gp_rel reference renders symbolically, and an unnamed target row read as the raw
-            # number scored an operand difference for bytes that matched (a PS2 crew's eight flag-leaf twins sat at
-            # 78.3% on this alone)
-            relocs.append((off, R_MIPS_GPREL16, (gp + mips.signed_immediate(ln.word & 0xFFFF)) & 0xFFFFFFFF))
+    if gp:
+        relocs += missing_gp_relocs(code, big_endian, gp, {r[0] for r in relocs})
     return RomTarget(fn.name, fn.vram, code, relocs, big_endian, gp)
 
 

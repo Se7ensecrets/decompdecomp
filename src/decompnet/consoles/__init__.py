@@ -238,14 +238,21 @@ class Console:
         return split.split_rom(workdir, picked.filename, self, picked, log=log, symbols=symbols)
 
     def target_from_row(self, fn: dict, cfg: dict):
-        """ROM mode: a function's target from what the project stored (its bytes, and the addresses it refers to)."""
+        """ROM mode: a function's target from what the project stored (its bytes, and the addresses it refers to).
+        A $gp-relative load or store whose address nothing recorded (a project imported before the app read those
+        off the code, or a reference the splitter couldn't symbolize) gets its address here: the instruction itself
+        carries it, and the diff must name it on both sides (rom.match.missing_gp_relocs)."""
         import json
 
         from ..rom import match
 
-        return match.RomTarget(fn["name"], fn["vram"], fn["target"],
-                               match.RomTarget.relocs_from_json(json.loads(fn["relocs"])),
-                               cfg.get("big_endian", True), cfg.get("gp", 0))
+        gp = cfg.get("gp", 0)
+        relocs = match.RomTarget.relocs_from_json(json.loads(fn["relocs"]))
+        if gp and fn["target"]:
+            relocs = relocs + match.missing_gp_relocs(fn["target"], cfg.get("big_endian", True), gp,
+                                                      {r[0] for r in relocs})
+        return match.RomTarget(fn["name"], fn["vram"], fn["target"], relocs,
+                               cfg.get("big_endian", True), gp)
 
     def target_from_split(self, fn, resolve, big_endian: bool, gp: int):
         """ROM mode: a just-split function's target, with the address behind every reference its assembly names."""
