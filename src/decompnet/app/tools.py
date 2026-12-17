@@ -558,12 +558,14 @@ def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]])
     async def compile_and_diff(ctx: Context, function: str, source: str) -> str:
         """Compile your code for `function` and diff it against the original; score 0 = byte-identical.
 
-        ROM projects: compiled with the game's compiler (context.h included), linked at the function's
-        address and compared with the ROM. Forks: send the complete definition (plus any #include "...",
-        prototypes, externs or #pragma lines it needs); it replaces the function in its source file, which is
-        built with the project's build system and diffed with objdiff. Several functions ("a, b, c"): send all
-        their definitions in one source; each is judged on its own. One claim gets at most twice the function's
-        move-on number of compiles without a better score (in a row or not); then it takes no more: release_function."""
+        ROM projects: compiled with the address's designated compiler and flags — an applied range's, else the
+        project's; a compiler or flags you pass is not taken here (try_compiler does that), and the reply says which
+        compiler an applied range pinned. Linked at the function's address and compared with the ROM. Forks: send the
+        complete definition (plus any #include "...", prototypes, externs or #pragma lines it needs); it replaces the
+        function in its source file, which is built with the project's build system and diffed with objdiff. Several
+        functions ("a, b, c"): send all their definitions in one source; each is judged on its own. One claim gets at
+        most twice the function's move-on number of compiles without a better score (in a row or not); then it takes
+        no more: release_function."""
         return await run(ctx, "compile_and_diff", function=function, source=source)
 
     @mcp.tool(meta=ALWAYS_LOAD)

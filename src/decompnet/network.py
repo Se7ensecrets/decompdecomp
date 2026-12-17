@@ -1139,6 +1139,20 @@ class Network:
     def compile_and_diff(self, agent: Agent, function: str, source: str, project: str | None = None) -> str:
         return self.attempt(agent, function, source, project)["text"]
 
+    def _designated_note(self, proj, fn) -> str:
+        """When the function sits in an applied compiler range, what the judge built it with, as a line for the
+        score: an agent comparing the judge's score with try_compiler's needs to know the judge pinned the range's
+        recorded compiler and flags (a PS2 crew measured the judge 30-50 points below try_compiler on identical C
+        and spent rounds on the difference before the two lines said which compiler each built with)."""
+        cfg = json.loads(proj["config"])
+        ranged = next((r for r in cfg.get("compiler_ranges") or []
+                       if fn["vram"] is not None and r["start"] <= fn["vram"] < r["end"]), None)
+        if ranged is None or "compiler" not in cfg:
+            return ""
+        from . import consoles
+        label = f"{consoles.compiler_name(ranged['toolchain'])} {' '.join(ranged['flags'])}".strip()
+        return f"Built with {label}, this address range's compiler."
+
     def attempt(self, agent: Agent, function: str, source: str, project: str | None = None) -> dict:
         """Compile, score and record one attempt. Returns {"text", "score", "matched"} (score None: didn't compile)."""
         fn = self._function(function, project)
@@ -1171,8 +1185,9 @@ class Network:
         result = self._compile(proj, ctx["header"], source, fn)
 
         if not result.ok:
+            note = self._designated_note(proj, fn)
             self._record(fn, agent, None, source, ctx["version"])
-            text = f"❌ COMPILE ERROR (context v{ctx['version']})\n{result.log.strip()}"
+            text = f"❌ COMPILE ERROR (context v{ctx['version']})\n" + (f"{note}\n" if note else "") + result.log.strip()
             self.remember_compile(key, agent, fn, text, None)
             # it counts against the move-on number and the claim's compile limit, so it says where it stands too
             # (#286); repeat_of adds it to the remembered text the same way
@@ -1206,6 +1221,8 @@ class Network:
             head = (f"score {d.score} ({scoring.percent_text(d.percent)} match) — best so far {best}. "
                     f"Target {len([r for r in d.rows if r[1]])} insns, yours {len([r for r in d.rows if r[2]])}.")
             head += self._what_changed(d, last["score"] if last else None)
+            if (note := self._designated_note(proj, fn)):
+                head += f"\n{note}"
             if d.rows and all(m == " " for m, _, _ in d.rows):
                 head += ("\nNOT A MATCH YET: every instruction reads the same, but the bytes differ"
                          + (" because of the linking notes at the end: fix those." if problems else

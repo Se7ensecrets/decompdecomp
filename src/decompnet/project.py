@@ -10,12 +10,27 @@ from . import kits, linuxvm, toolchains, wsl
 from .compiler import CompilerConfig
 
 
+def compiler_settings(cfg: dict, toolchain: str | None = None, flags: list[str] | None = None) -> dict:
+    """The project's compiler entry with another toolchain and flags in it, everything else it says kept (a kit's
+    read-only paths, the project's include dirs, its command and timeout). Every compile outside the judge's own
+    attempt path (try_compiler, search_flags, the range checks' verdicts) must build exactly what the judge would
+    build with the same toolchain and flags: a bare toolchain+flags pair drops those settings and measures a build
+    the judge can never produce (a PS2 crew measured the judge 30-50 points below try_compiler on identical C and
+    burned rounds on the difference)."""
+    own = {**cfg["compiler"]}
+    if toolchain is not None:
+        own["toolchain"] = toolchain
+    if flags is not None:
+        own["flags"] = flags
+    return own
+
+
 def compiler_for(cfg: dict, vram: int | None) -> dict:
     """The compiler a function at `vram` is built with: its address range's, for a game built by more than one (GTA
     San Andreas: EE-GCC 2.95.3, and CodeWarrior 3.0.1 -O3 for some of its code), else the project's."""
     for r in cfg.get("compiler_ranges") or []:
         if vram is not None and r["start"] <= vram < r["end"]:
-            return {**cfg["compiler"], "toolchain": r["toolchain"], "flags": r["flags"]}
+            return compiler_settings(cfg, r["toolchain"], r["flags"])
     return cfg["compiler"]
 
 

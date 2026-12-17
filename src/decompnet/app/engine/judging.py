@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -379,12 +380,13 @@ class JudgeMixin:
 
     def _judge_with(self, proj, fn, toolchain: str, flags: list[str], source: str):
         """(matched, diff or None, log) for C built with this compiler and flags, judged like an attempt, recording
-        nothing."""
+        nothing. The compiler entry keeps everything the project's says (project.compiler_settings): this must build
+        what the judge builds with the same toolchain and flags."""
         from ...compiler import compile_source
-        from ...project import compiler_config
+        from ...project import compiler_config, compiler_settings
 
         header = self._context(proj["id"], fn["unit"])["header"]
-        settings = {"toolchain": toolchain, "flags": flags, "timeout": 20}
+        settings = compiler_settings(json.loads(proj["config"]), toolchain, flags)
         result = compile_source(compiler_config(Path(proj["root"]), {"compiler": settings}), header, source)
         if not result.ok:
             return False, None, result.log
