@@ -2,7 +2,7 @@
 
 - the relocations a match ignores the bits of, and how capstone reads its code; the PSP's Allegrex (a console's
   `cpu_variant`), whose VFPU and min/max/clz/clo capstone reads as other instructions, is read by rabbitizer
-  instead (allegrex_lines);
+  instead (allegrex_lines), and so is the PS2's Emotion Engine, whose lq/sq capstone reads as ext/ins (r5900_lines);
 - code no compiler makes (asm_reason): coprocessor 0 (the system: mfc0, mtc0, rfe, eret) or a console's coprocessor 2
   (the PS2's VU0: ctc2, mtc2, lwc2, cop2 commands), which C compilers never emit (C that drives VU0 does it with
   inline asm, which decompdecomp doesn't take), or the Allegrex's VFPU; a system call (a kernel entry stub); code
@@ -81,6 +81,9 @@ GP_SEARCH_BYTES = 0x400  # how far after the entry point start-up code sets $gp
 
 
 ALLEGREX = "allegrex"  # Console.cpu_variant of the PSP's processor
+R5900 = "r5900"  # Console.cpu_variant of the PS2's Emotion Engine: its 16-byte loads and stores (lq, sq) share
+# their encodings with MIPS32r2's SPECIAL3 space (0x1E/0x1F), which capstone reads as ext/ins and .word garbage —
+# the differ showed both sides of a PS2 diff rows no compiler makes, and agents probed them as if they were code.
 # the Allegrex's VFPU (vector unit) instructions, by opcode: COP2 (mfv, mtv, bvf...), the VFPU0-7 groups (vadd,
 # vmul, vcmp, vmov, vpfxs, vmmul, vnop...) and its loads and stores (lv.s, lv.q, lvl.q, sv.s, sv.q, svl.q). On other
 # MIPS several of these are ordinary compiled code (daddiu, ld, sd), so they only mean the VFPU on an Allegrex.
@@ -109,11 +112,36 @@ def allegrex_lines(code: bytes, big_endian: bool) -> list[tuple[int, str, str]]:
     return out
 
 
-def rabbitizer_category(cpu: str = ""):
-    """rabbitizer's reading of a console's processor (Console.cpu_variant): the Allegrex's, or plain MIPS."""
+def r5900_lines(code: bytes, big_endian: bool) -> list[tuple[int, str, str]]:
+    """An Emotion Engine function's (offset, mnemonic, operands), decoded by rabbitizer: the EE's lq and sq share
+    their encodings with MIPS32r2's SPECIAL3 (ext/ins), so capstone renders the game's 16-byte saves as rows no
+    compiler makes (a PS2 diff showed `ext $s0,$sp,0,1` and `.byte` on both sides, and agents probed them as if
+    they were code). Branches read `.L<offset>` and jumps their target, as scoring's capstone path writes them, so
+    a change of position alone never shows as a difference."""
     import rabbitizer
 
-    return rabbitizer.InstrCategory.R4000ALLEGREX if cpu == ALLEGREX else rabbitizer.InstrCategory.CPU
+    order = "big" if big_endian else "little"
+    out = []
+    for at in range(0, len(code) - 3, 4):
+        word = int.from_bytes(code[at:at + 4], order)
+        ins = rabbitizer.Instruction(word, 0, rabbitizer.InstrCategory.R5900)
+        imm = (f".L{at + ins.getBranchOffsetGeneric():x}" if ins.isBranch()
+               else f"{jump_target(word, 0):#x}" if ins.isJumpWithAddress() else None)
+        mnemonic, _, operands = ins.disassemble(immOverride=imm).partition(" ")
+        if mnemonic == ".word":  # a word it can't read: rabbitizer adds a comment, the word alone compares
+            operands = f"{word:#010x}"
+        out.append((at, mnemonic, operands.strip()))
+    return out
+
+
+def rabbitizer_category(cpu: str = ""):
+    """rabbitizer's reading of a console's processor (Console.cpu_variant): the Allegrex's, the Emotion Engine's,
+    or plain MIPS."""
+    import rabbitizer
+
+    if cpu == ALLEGREX:
+        return rabbitizer.InstrCategory.R4000ALLEGREX
+    return rabbitizer.InstrCategory.R5900 if cpu == R5900 else rabbitizer.InstrCategory.CPU
 
 
 def is_frame(word: int) -> bool:

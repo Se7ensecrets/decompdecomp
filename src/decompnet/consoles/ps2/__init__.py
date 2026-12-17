@@ -34,6 +34,7 @@ class PlayStation2(Console):
     status = BETA  # tested on real games (GTA San Andreas, Ridge Racer V), not yet rebuilt byte for byte whole
     arch = "mips"
     big_endian = False
+    cpu_variant = mips.R5900  # the differ reads lq/sq with arch/'s own reader: capstone renders them as ext/ins
     mode = ROM
     layout = "splat"
     compilers = (

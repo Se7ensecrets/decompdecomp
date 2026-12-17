@@ -1,7 +1,8 @@
 # Matching PlayStation 2 code
 
 CPU: the Emotion Engine (R5900), MIPS III-like with 128-bit registers.
-- `lq`/`sq` move 128 bits; MMI instructions (`pcpyld`, `paddw`, `pextlw`...) come from inlined
+- `lq`/`sq` move 128 bits; the differ reads them as themselves (capstone would render their encodings as
+  `ext`/`ins` rows no compiler makes); MMI instructions (`pcpyld`, `paddw`, `pextlw`...) come from inlined
   memcpy/memset or vector code.
 - `mult rd, rs, rt` (three operands) and `madd` exist; `mflo` still appears.
 - The FPU is single precision only: `double` arithmetic becomes calls (`__adddf3`, `__muldf3`): if you

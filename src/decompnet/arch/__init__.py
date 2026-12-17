@@ -56,7 +56,7 @@ class Arch:
 ARCHES = [
     Arch("mips", "MIPS", mips.CAPSTONE, mips.RELOC_MASKS, mips.asm_reason, True,
          frozenset({COMPILER_MAP, CLASSES, BOUNDARIES, STRUCTS}), mips_fields.read_facts,
-         variants={mips.ALLEGREX: mips.allegrex_lines}, is_padding=mips.is_padding,
+         variants={mips.ALLEGREX: mips.allegrex_lines, mips.R5900: mips.r5900_lines}, is_padding=mips.is_padding,
          ends_in_delay_branch=mips.ends_in_delay_branch),
     Arch("ppc", "PowerPC", ppc.CAPSTONE, ppc.RELOC_MASKS, ppc.asm_reason, is_padding=ppc.is_padding),
     Arch("ppc64", "PowerPC64", ppc64.CAPSTONE, ppc64.RELOC_MASKS, ppc64.asm_reason, features=frozenset({BOUNDARIES}), is_padding=ppc.is_padding),
