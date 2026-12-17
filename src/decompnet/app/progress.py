@@ -45,7 +45,7 @@ def _hash(text: str | None) -> str | None:
     return None if text is None else hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
-def _config_key(proj, cfg: dict) -> str:
+def render_key(proj, cfg: dict) -> str:
     """A digest of only the settings a progress folder's manifest is rendered from.
 
     Spending, check marks and the stored revision change constantly and must not look like a manifest edit; a title,
@@ -649,7 +649,7 @@ class Progress:
                     raise NetworkError("Progress changed while the project was being rebuilt. Read it again and retry.")
                 saves._remember_revision(self.net, slug, json.loads(rendered[saves.MANIFEST]))
                 self._remember(project_id, _read(folder), rendered,
-                               _config_key(proj, self.net.cfg(proj)), dirty.token, dirty_tokens)
+                               render_key(proj, self.net.cfg(proj)), dirty.token, dirty_tokens)
                 self.revisions[slug] = self.revisions.get(slug, 0) + 1
             finally:
                 self.local.busy = False
@@ -713,14 +713,14 @@ class Progress:
                     folder = saves.default_folder(self.net, slug)
                     state = self._state(pid)
                     dirty = self._dirty(pid)
-                    config_key = _config_key(proj, self.net.cfg(proj))
+                    rendered_key = render_key(proj, self.net.cfg(proj))
                     failed = None if (force if retry is None else retry) else self.failed.get(slug)
                     if (failed and slug in self.errors and time.monotonic() - failed[1] < RETRY_FAILED_SECONDS
-                            and failed[0] == (dirty.token, config_key, self._signature(folder))):
+                            and failed[0] == (dirty.token, rendered_key, self._signature(folder))):
                         raise _StillFailing(self.errors[slug])
                     changed_db = state is not None and (
                         dirty.token != state.dirty_token or dirty.functions or dirty.headers or dirty.metadata
-                        or state.config_key is None or config_key != state.config_key)
+                        or state.config_key is None or rendered_key != state.config_key)
                     if state is not None and not changed_db:
                         if not force and time.monotonic() - self.checked.get(slug, 0) < CHECK_SECONDS:
                             return False
@@ -787,7 +787,7 @@ class Progress:
             proj = self.net._project(slug)
             if self.net.is_rom(proj):
                 folder = saves.default_folder(self.net, slug)
-                key = (self._dirty(proj["id"]).token, _config_key(proj, self.net.cfg(proj)), self._signature(folder))
+                key = (self._dirty(proj["id"]).token, render_key(proj, self.net.cfg(proj)), self._signature(folder))
                 self.failed[slug] = (key, time.monotonic())
         except (NetworkError, OSError):  # (a project removed meanwhile: nothing to wait for)
             self.failed.pop(slug, None)
@@ -811,7 +811,7 @@ class Progress:
         disk = _read(folder)
         proj = net._project(slug)
         self.published[slug] = set(changes) | set(removed)
-        self._remember(proj["id"], disk, rendered, _config_key(proj, net.cfg(proj)),
+        self._remember(proj["id"], disk, rendered, render_key(proj, net.cfg(proj)),
                        dirty.token, dirty_tokens)
         return bool(changes or removed)
 
@@ -884,16 +884,16 @@ class Progress:
         pid = proj["id"]
         state = self._state(pid)
         dirty = self._dirty(pid)
-        config_key = _config_key(proj, cfg)
+        rendered_key = render_key(proj, cfg)
         stored_token = state.dirty_token if state is not None else None
         db_changed = (dirty.token != stored_token or dirty.functions or dirty.headers or dirty.metadata)
-        config_changed = state is not None and (state.config_key is None or config_key != state.config_key)
+        config_changed = state is not None and (state.config_key is None or rendered_key != state.config_key)
         baseline = self._baseline(pid)
         signature = self._signature(folder)
         if baseline is not None and self.signatures.get(slug) == signature:
             if not db_changed and not config_changed:
                 return False
-            result = self._publish_changes(slug, proj, folder, baseline, dirty, config_key)
+            result = self._publish_changes(slug, proj, folder, baseline, dirty, rendered_key)
             if result is not None:
                 return result
         disk = _read(folder)
@@ -901,7 +901,7 @@ class Progress:
         if baseline is not None and snapshot.files == baseline.disk.files:
             if not db_changed and not config_changed:
                 return False
-            result = self._publish_changes(slug, proj, folder, baseline, dirty, config_key)
+            result = self._publish_changes(slug, proj, folder, baseline, dirty, rendered_key)
             if result is not None:
                 return result
             disk = _read(folder)
@@ -1015,7 +1015,7 @@ class Progress:
                     if not toolchains.known(toolchain):
                         # #118: no Setup can install a compiler decompdecomp doesn't know. Open the project and
                         # leave the folder's sources unjudged until the user picks one in Settings.
-                        self.blocked[slug] = (self._signature(folder), dirty.token, config_key)
+                        self.blocked[slug] = (self._signature(folder), dirty.token, rendered_key)
                         self.errors[slug] = (f"progress/decompdecomp.json names {toolchain}, which isn't a compiler "
                                              "decompdecomp has. Pick one in this project's Settings; its saved code "
                                              "waits until then.")
@@ -1114,9 +1114,9 @@ class Progress:
             applied_dirty = self._dirty(pid)
             applied_tokens = [r["token"] for r in self._dirty_files(pid)]
             rendered, _ = saves._render(net, slug)
-            self._remember(pid, disk, rendered, _config_key(proj, net.cfg(proj)),
+            self._remember(pid, disk, rendered, render_key(proj, net.cfg(proj)),
                            applied_dirty.token, applied_tokens)
             return True
         if baseline is None:
-            return self._publish_initial(slug, proj, folder, disk, dirty, config_key)
+            return self._publish_initial(slug, proj, folder, disk, dirty, rendered_key)
         return False

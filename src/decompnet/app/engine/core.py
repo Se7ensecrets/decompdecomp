@@ -15,6 +15,7 @@ from ... import consoles, hostenv
 from ...network import Agent, Network, NetworkError, hash_token
 from ...rom import split
 from ...rom.symbols import Symbol, SymbolTable
+from ..progress import render_key
 from .common import _ADDRESS
 
 # Settings parsed, by their text: GTA San Andreas's are 193 KB, and one request read them 4 to 12 times (a range
@@ -326,13 +327,24 @@ class Core(Network):
             raise
 
     def _update_cfg(self, slug: str, change) -> dict:
-        """Change a project's config in one transaction (change(cfg) edits it in place)."""
+        """Change a project's config in one transaction (change(cfg) edits it in place).
+
+        The progress folder syncs after — but forced, and under the project's lock, only when the change reaches it
+        (progress.config_key is exactly what the folder's render reads). The high-frequency writers (a range check's
+        evidence after every verdict, spend) must not hold that lock through a whole-folder scan and manifest render
+        for a folder that will not change: queued behind it, every heavy tool call starved (a PS2 crew's hour-long
+        wedge, py-spy showing ten threads in Progress.sync holding compiler slots). The autosave publishes the rest
+        within a second; a cheap sync here still sees an editor's write."""
         proj = self._project(slug)
         with self.store.tx() as db:
             cfg = json.loads(db.execute("SELECT config FROM projects WHERE id=?", (proj["id"],)).fetchone()["config"])
+            rendered = render_key(proj, cfg)
             change(cfg)
             db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(cfg), proj["id"]))
-        self.progress.sync(slug, force=True)
+        if render_key(proj, cfg) != rendered:
+            self.progress.sync(slug, force=True)
+        else:
+            self.progress.sync(slug)
         return cfg
 
     def local_agent(self, name: str) -> tuple[Agent, str]:
