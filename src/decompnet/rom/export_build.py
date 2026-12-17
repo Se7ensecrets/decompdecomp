@@ -204,6 +204,10 @@ def trim(path: Path) -> None:
 
 def build_objects(todo: list[tuple[str, str, str]]) -> None:
     vram_of = {c_source(fn): fn["vram"] for fn in B["functions"] if c_source(fn)}  # a range's compiler builds its C
+    name_of = {c_source(fn): fn["name"] for fn in B["functions"] if c_source(fn)}
+    # a match built by another compiler than its address's range records it (build.json's match_compilers): its C
+    # builds with that one, the way decompdecomp verified it
+    recorded = B.get("match_compilers") or {}
     configs = {}
     as_ = binutils("as")
     for kind, src, obj in todo:
@@ -214,7 +218,7 @@ def build_objects(todo: list[tuple[str, str, str]]) -> None:
         if kind == "asm":
             run([as_, *B["as_flags"], "-o", obj, src])
         else:
-            compiler = compiler_for(B, vram_of.get(src))
+            compiler = recorded.get(name_of.get(src)) or compiler_for(B, vram_of.get(src))
             key = json.dumps(compiler, sort_keys=True)
             cfg = configs.get(key) or configs.setdefault(key, compiler_config(ROOT, {"compiler": compiler}))
             argv = [a.replace("{src}", src).replace("{obj}", obj).replace("{include}", "include") for a in cfg.cmd]
@@ -396,7 +400,7 @@ def check(name: str) -> bool:
                     return image[at:at + n]
         return None
 
-    cfg = compiler_config(ROOT, {"compiler": compiler_for(B, fn["vram"])})
+    cfg = compiler_config(ROOT, {"compiler": (B.get("match_compilers") or {}).get(name) or compiler_for(B, fn["vram"])})
     text = (ROOT / src).read_text(encoding="utf-8")
     m = re.match(r'\s*#include "([^"]+)"\s*\n', text)
     header = (ROOT / "include" / m.group(1)).read_text(encoding="utf-8") if m else ""

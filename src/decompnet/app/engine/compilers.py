@@ -11,10 +11,11 @@ import re
 import threading
 import time
 from bisect import bisect_left, bisect_right
+from concurrent.futures import as_completed
 
 from ... import arch, compilermap, consoles, toolchains
 from ...network import Agent, NetworkError
-from ...project import compiler_for
+from ...project import compiler_for, match_compiler_of
 from .common import parse_ranges
 
 # Flag search (search_flags): the flags of each compiler family worth trying, at most MAX_FLAG_VARIANTS compiles
@@ -29,6 +30,61 @@ FLAG_EXTRAS = {"gcc": ("-fno-strength-reduce", "-fno-schedule-insns"),
 SMALL_DATA_SIZES = (0, 8)
 MAX_FLAG_VARIANTS = 12
 FLAGS_SHOWN = 6
+
+
+# The re-record of the matches' compilers (record_match_compilers): how many other compilers a match tries after
+# the one its era suggests (each is a compile; the era's own is nearly always the one, and the project's history
+# names every compiler it ever used)
+RERECORD_EXTRA_CANDIDATES = 6
+
+
+def _compiler_from_label(label: str, names: list[tuple[str, str]]) -> dict | None:
+    """A compiler entry from an event's display text ({toolchain, flags}), or None: not one of this console's.
+    Older versions spelled the names differently ("EE-GCC 3.2 (040921)", "EE-GCC 2.95.3 (SN Systems 136)" for
+    today's "EE-GCC 3.2" and "EE-GCC 2.95.3 (SN)"), so the comparison runs with any parenthesized qualifier gone."""
+    label = re.sub(r"\s+\([^)]*\)", "", label.strip())
+    for name, tc in names:
+        clean = re.sub(r"\s+\([^)]*\)$", "", name)
+        if label == clean:
+            return {"toolchain": tc, "flags": []}
+        if label.startswith(clean + " "):
+            return {"toolchain": tc, "flags": label[len(clean):].strip().split()}
+    return None
+
+
+def _compiler_timeline(events, names: list[tuple[str, str]]) -> tuple[list, list]:
+    """(defaults, ranges) from a project's compiler events, in order: (when, entry) and (when, start, end, entry)
+    with entry None for "the project's compiler again for ..." (a range removed). Range checks and the survey's own
+    lines are not changes: they only say what the evidence shows."""
+    defaults, ranges = [], []
+    for row in events:
+        detail = row["detail"]
+        if "range check" in detail or "survey" in detail:
+            continue
+        m = re.match(r"^(.+) for (0x[0-9A-Fa-f]+)-(0x[0-9A-Fa-f]+)$", detail)
+        if m:
+            label = m.group(1).strip()
+            ranges.append((row["created_at"], int(m.group(2), 16), int(m.group(3), 16),
+                           None if label == "the project's compiler" else _compiler_from_label(label, names)))
+        else:
+            entry = _compiler_from_label(detail, names)
+            if entry is not None:
+                defaults.append((row["created_at"], entry))
+    return defaults, ranges
+
+
+def _era_compiler(r, defaults: list, ranges: list) -> dict | None:
+    """The compiler in force where the function sits when it matched: the newest range state at its address, else
+    the newest default set before it (a project never events a match older than its first change: its first
+    default came with the import, which writes no event)."""
+    entry = None
+    for t, start, end, e in ranges:
+        if t <= r["matched_at"] and start <= (r["vram"] or -1) < end:
+            entry = e
+    if entry is None:
+        before = [d for d in defaults if d[0] <= r["matched_at"]]
+        entry = before[-1][1] if before else None
+    return {"toolchain": entry["toolchain"], "flags": list(entry["flags"])} if entry else None
 
 
 class CompilerMixin:
@@ -169,6 +225,116 @@ class CompilerMixin:
                 state.update(state="error", error=str(e))
         threading.Thread(target=run, daemon=True, name=f"survey-{slug}").start()
         return state
+
+    def start_recording_match_compilers(self, slug: str) -> dict:
+        """The matches' compiler re-record in the background (one per project): started, running with counts, or
+        the last run's result."""
+        state = self.rerecords.get(slug)
+        if state and state["state"] == "running":
+            return state
+        state = self.rerecords[slug] = {"state": "running", "recorded": 0, "total": 0, "left": 0, "error": None,
+                                        "t": time.time()}
+
+        def run():
+            try:
+                state.update(self.record_match_compilers(slug, state=state))
+                state["state"] = "done"
+            except Exception as e:  # noqa: BLE001  a background job says why it stopped
+                logging.getLogger("decompdecomp").exception("recording the matches' compilers failed")
+                state.update(state="error", error=str(e))
+
+        threading.Thread(target=run, daemon=True, name=f"match-compilers-{slug}").start()
+        return state
+
+    def record_match_compilers(self, slug: str, log=print, state: dict | None = None) -> dict:
+        """Record which compiler built each match that predates the record (a project whose compiler changed under
+        its matches: its header froze, every edit rejected because the old matches no longer validated against
+        today's compiler). The events' timeline says what was in force when each function matched; a candidate is
+        recorded only after the match's C reproduces its bytes with it, and one the timeline can't name tries the
+        other compilers the project has used. A match older than the project's first compiler event has no era to
+        read (the import writes none): its candidates are the project's known compilers alone."""
+        self._rom_only(slug, "recording the matches' compilers")
+        proj = self._project(slug)
+        cfg = self.cfg(proj)
+        rows = [r for r in self.store.all("SELECT * FROM functions WHERE project_id=? AND status='matched' AND "
+                                          "matched_source IS NOT NULL ORDER BY matched_at", proj["id"])
+                if match_compiler_of(r) is None]
+        state = state if state is not None else {}
+        state.update(state="running", total=len(rows), recorded=0, left=len(rows))
+        if not rows:
+            return {"recorded": 0, "total": 0, "left": 0}
+        names = [(consoles.compiler_name(c.id), c.id) for c in consoles.get(cfg["platform"]).compilers]
+        defaults, ranges = _compiler_timeline(
+            self.store.all("SELECT created_at, detail FROM events WHERE kind='compiler' AND project_id=? ORDER BY id",
+                           proj["id"]), names)
+        # every compiler the project has ever used, newest first: what a match without an era tries
+        history = [(e["toolchain"], tuple(e["flags"])) for _, e in reversed(defaults)]
+        history += [(e["toolchain"], tuple(e["flags"])) for _, _, _, e in reversed(ranges) if e is not None]
+        history.append((cfg["compiler"]["toolchain"], tuple(cfg["compiler"]["flags"])))
+        history += [(r["toolchain"], tuple(r["flags"])) for r in reversed(cfg.get("compiler_ranges") or [])]
+        seen: set = set()
+        profiles = [p for p in history if not (p in seen or seen.add(p))]
+        progress = getattr(log, "progress", lambda value: None)
+        check_cancel = getattr(log, "check_cancel", lambda: None)
+
+        def check(r):
+            """The compiler that reproduces the match: its era's, else the project's others (a compile each)."""
+            check_cancel()
+            era = _era_compiler(r, defaults, ranges)
+            if era is None and defaults:
+                # older than every event (the import writes none): the first default the project recorded is the
+                # best guess left, and the compile still has to agree
+                era = defaults[0][1]
+            era_key = (era["toolchain"], tuple(era["flags"])) if era else None
+            candidates = ([era_key] if era else []) + [p for p in profiles if p != era_key]
+            limit = (1 + RERECORD_EXTRA_CANDIDATES) if era else RERECORD_EXTRA_CANDIDATES
+            for tc, flags in candidates[:limit]:
+                try:
+                    ok, _, _ = self._judge_with(proj, r, tc, list(flags), r["matched_source"])
+                except (toolchains.ToolchainError, OSError):
+                    continue  # a compiler since uninstalled: the next candidate answers
+                if ok:
+                    return r["id"], {"toolchain": tc, "flags": list(flags)}
+            return r["id"], None
+
+        recorded, tried = [], 0
+        for offset in range(0, len(rows), 32):
+            batch = rows[offset:offset + 32]
+            pending = [self._pool.submit(check, r) for r in batch]
+            writes = []
+            try:
+                for future in as_completed(pending):
+                    fid, entry = future.result()
+                    tried += 1
+                    if entry is not None:
+                        writes.append((fid, entry))
+            finally:
+                for future in pending:
+                    future.cancel()
+            with self.store.tx() as db:
+                for fid, entry in writes:
+                    row = db.execute("SELECT meta FROM functions WHERE id=? AND status='matched'", (fid,)).fetchone()
+                    if row is None:
+                        continue  # reopened while the check ran: it isn't a match any more
+                    try:
+                        meta = json.loads(row["meta"]) if row["meta"] else {}
+                    except ValueError:
+                        meta = {}
+                    meta["match_compiler"] = entry
+                    db.execute("UPDATE functions SET meta=? WHERE id=?", (json.dumps(meta), fid))
+            recorded += writes
+            state.update(recorded=len(recorded), left=len(rows) - len(recorded), tried=tried)
+            progress({"phase": "recording", "recorded": len(recorded), "tried": tried, "total": len(rows)})
+            if tried % 256 < len(batch):
+                log(f"{len(recorded)} of {len(rows)} recorded so far")
+        with self.store.tx() as db:
+            self._event(db, proj["id"], None, "compiler",
+                        f"recorded the compiler {len(recorded)} of {len(rows)} match(es) were built with")
+        said = (f"Recorded the compiler {len(recorded)} of {len(rows)} matched function(s) were built with"
+                + (f"; {len(rows) - len(recorded)} left unrecorded (no candidate reproduced their bytes)"
+                   if len(recorded) < len(rows) else "") + ".")
+        log(said)
+        return {"recorded": len(recorded), "total": len(rows), "left": len(rows) - len(recorded)}
 
     def _compiler_comparison_profiles(self, proj, *, flags_only=False, used_profiles_only=False):
         cfg = self.cfg(proj)
@@ -850,10 +1016,12 @@ class CompilerMixin:
             cfg["compiler_ranges"] = sorted(keep, key=lambda r: r["start"])
         self._update_cfg(slug, change)
         proj = self._project(slug)
-        # functions already matched in those ranges must still match with it (auto-adjust runs unattended)
+        # functions already matched in those ranges must still match with it (auto-adjust runs unattended): built
+        # with the range's compiler, which is today's for their address — each match's own record says nothing
+        # about whether the NEW range fits the code
         inside = [f for f in self.store.all("SELECT * FROM functions WHERE project_id=? AND status='matched'", proj["id"])
                   if any(a <= (f["vram"] or -1) < b for a, b in ranges)]
-        broken = self.regression_test(proj, None, only=inside,
+        broken = self.regression_test(proj, None, only=inside, use_recorded=False,
                                       header_for=lambda f: self._context(proj["id"], f["unit"])["header"]) if inside else []
         reopened = []
         if broken and reopen and not toolchain:
@@ -905,7 +1073,9 @@ class CompilerMixin:
             self._event(db, proj["id"], None, "compiler", f"{tc.name} {' '.join(cfg['compiler']['flags'])}")
         matched = self.store.all("SELECT * FROM functions WHERE project_id=? AND status='matched' ORDER BY vram", proj["id"])
         sample = matched[::max(1, len(matched) // 40)][:40]
-        broken = self.regression_test(self._project(slug), None, only=sample,
+        # the same question as set_compiler_ranges': do these matches survive the NEW default, not does each still
+        # match the compiler that built it (its record answers that already)
+        broken = self.regression_test(self._project(slug), None, only=sample, use_recorded=False,
                                       header_for=lambda f: self._context(proj["id"], f["unit"])["header"]) if guard and sample else []
         if broken:
             self._update_cfg(slug, lambda c: c.__setitem__("compiler", before))

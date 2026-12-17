@@ -16,7 +16,8 @@ MATCHING = REQUIRED | {'get_candidate','function_brief','compile_patch','try_rec
     'read_file','search_code','edit_file','file_status','standins_for'}
 PRESETS = {'full': ('All tools', None), 'matching': ('Matching essentials', MATCHING),
            'investigation': ('Compiler and data investigation', MATCHING | {'read_data','get_class','guess_struct',
-               'compiler_map','try_compiler','search_flags','compiler_experiments','get_compiler_trial','suggest','report_boundary'}),
+               'compiler_map','try_compiler','search_flags','compiler_experiments','get_compiler_trial','suggest','report_boundary',
+               'record_match_compilers'}),
            'polishing': ('Polishing and names', REQUIRED | {'claim_readable','make_readable','tidy_done','rename_symbol',
                'guide','get_context','edit_context','read_file','edit_file','file_status','search_code','add_note','find_similar'})}
 

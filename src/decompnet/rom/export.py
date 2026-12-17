@@ -24,7 +24,7 @@ import yaml
 from .. import toolchains
 from ..hostenv import NO_WINDOW, console_python
 from ..limits import capped
-from ..project import compiler_for
+from ..project import compiler_for, match_compiler_of
 from . import match
 from .symbols import AUTO_NAME
 
@@ -158,6 +158,7 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
     functions.sort(key=lambda f: f["vram"])
 
     objects, private, as_fallback = [], [], []
+    match_compilers = {}  # a function whose match records another compiler than its address gets today: build.py builds it with the record
     for f in functions:
         row = rows.get(f["vram"])
         f["obj_asm"] = f"build/{Path(f['asm']).with_suffix('.o').as_posix()}"
@@ -166,7 +167,21 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
             continue
         unit = net._effective_unit(row, units)
         hdr = net._context(proj["id"], unit)["header"]
-        compiled = net._compile(proj, hdr, row["matched_source"], row)
+        # the match is reproduced with the compiler that produced it (its record), not the one its address gets
+        # today: a default or range that moved since must not push a matching function back to assembly
+        own = match_compiler_of(row) or compiler_for(cfg, row["vram"])
+        if "toolchain" not in own:
+            # the exported build picks each C file's compiler by toolchain id, which an unnamed compile command
+            # can't say: keep the function as assembly rather than ship C the build would get wrong
+            as_fallback.append((f["name"], "its compiler isn't a named toolchain the export's build can pick"))
+            f["kind"] = "asm"
+            continue
+        try:
+            compiled = net._compile(proj, hdr, row["matched_source"], row, compiler=own)
+        except toolchains.ToolchainError:
+            as_fallback.append((f["name"], "the compiler its match records isn't installed"))
+            f["kind"] = "asm"
+            continue
         if not compiled.ok:
             as_fallback.append((f["name"], "doesn't compile any more"))
             f["kind"] = "asm"
@@ -190,12 +205,15 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
         src = out / "src" / f["seg"] / f"{f['name']}.{'cpp' if compiled.language == 'c++' else 'c'}"  # as it compiled
         src.parent.mkdir(parents=True, exist_ok=True)
         include = "common.h" if not unit else f"common_{unit}.h"
-        prelude = toolchains.get(compiler_for(cfg, row["vram"])["toolchain"]).prelude
+        prelude = toolchains.get(own["toolchain"]).prelude
         src.write_text(exported_source(prelude, include, row["matched_source"]), encoding="utf-8")
         f["kind"] = "c"
         f["src"] = src.relative_to(out).as_posix()
         f["obj"] = f"build/src/{f['seg']}/{f['name']}.o"
         private += [(f["obj"], section, base) for section, base in bases.items()]
+        today = compiler_for(cfg, row["vram"])
+        if (own["toolchain"], list(own.get("flags") or [])) != (today["toolchain"], list(today.get("flags") or [])):
+            match_compilers[f["name"]] = {"toolchain": own["toolchain"], "flags": list(own.get("flags") or [])}
 
     # 3. everything else splat wrote: entry code, data, bss, binary blobs
     config = yaml.safe_load((out / "splat.yaml").read_text(encoding="utf-8"))
@@ -281,7 +299,10 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
     build = {
         "title": proj["name"], "platform": console.id, "image": base, "output": f"build/game{ext}",
         "sha1": hashlib.sha1(image).hexdigest(), "compiler": cfg["compiler"],
-        "compiler_ranges": cfg.get("compiler_ranges") or [], "gp": cfg.get("gp") or 0,
+        "compiler_ranges": cfg.get("compiler_ranges") or [],
+        # matches whose recorded compiler isn't the one their address gets today: build.py builds their C with it
+        **({"match_compilers": match_compilers} if match_compilers else {}),
+        "gp": cfg.get("gp") or 0,
         "big_endian": console.big_endian, "asm_preamble": console.asm_preamble,
         "as_flags": [*console.as_flags, "-G0", "-no-pad-sections", "-I", "include"],
         "ld_flags": ["-EB" if console.big_endian else "-EL", "--no-check-sections"],

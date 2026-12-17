@@ -19,10 +19,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import agents, scoring
+from . import agents, scoring, toolchains
 from .compiler import compile_source
 from .elfobj import FunctionObj, Reloc, extract_function
-from .project import compiler_config, compiler_for
+from .project import compiler_config, compiler_for, match_compiler_of
 from .store import Store
 
 SECONDS_PER_MINUTE = 60
@@ -644,11 +644,19 @@ class Network:
         row = self.store.one("SELECT name FROM agents WHERE id=?", agent_id) if agent_id else None
         return row["name"] if row else "?"
 
-    def _compile(self, proj, header: str, source: str, fn=None):
-        """Compiled with the project's compiler, or for `fn` the one its address range is built with."""
+    def _compiler_entry(self, proj, fn=None) -> dict:
+        """The compiler entry a function (else the project) builds with today: its address range's, for a game built
+        by more than one compiler, else the project's."""
         cfg = json.loads(proj["config"])
         if fn is not None and cfg.get("compiler_ranges"):
-            cfg = {**cfg, "compiler": compiler_for(cfg, fn["vram"])}
+            return compiler_for(cfg, fn["vram"])
+        return cfg["compiler"]
+
+    def _compile(self, proj, header: str, source: str, fn=None, compiler: dict | None = None):
+        """Compiled with the project's compiler, or for `fn` the one its address range is built with; `compiler`
+        (a match's record) builds it with that one instead."""
+        cfg = json.loads(proj["config"])
+        cfg["compiler"] = compiler if compiler is not None else self._compiler_entry(proj, fn)
         return compile_source(compiler_config(Path(proj["root"]), cfg), header, source)
 
     def _evaluate(self, fn, proj, obj: bytes) -> tuple[FunctionObj | None, bool | None, list[str]]:
@@ -1153,8 +1161,11 @@ class Network:
         label = f"{consoles.compiler_name(ranged['toolchain'])} {' '.join(ranged['flags'])}".strip()
         return f"Built with {label}, this address range's compiler."
 
-    def attempt(self, agent: Agent, function: str, source: str, project: str | None = None) -> dict:
-        """Compile, score and record one attempt. Returns {"text", "score", "matched"} (score None: didn't compile)."""
+    def attempt(self, agent: Agent, function: str, source: str, project: str | None = None,
+                compiler: dict | None = None) -> dict:
+        """Compile, score and record one attempt. Returns {"text", "score", "matched"} (score None: didn't compile).
+        `compiler` (a saved match's record) builds it with that one instead of the project's: a restore re-judging a
+        saved match under the compiler that made it."""
         fn = self._function(function, project)
         proj = self.store.one("SELECT * FROM projects WHERE id=?", fn["project_id"])
         now = time.time()
@@ -1182,7 +1193,7 @@ class Network:
         key = self.compile_key(fn, ctx["header"], str(ctx["version"]), proj["config"] or "", source)
         if not scratch and (again := self.repeat_of(key, agent, fn)) is not None:
             return again
-        result = self._compile(proj, ctx["header"], source, fn)
+        result = self._compile(proj, ctx["header"], source, fn, compiler=compiler)
 
         if not result.ok:
             note = self._designated_note(proj, fn)
@@ -1206,7 +1217,7 @@ class Network:
         matched_now = d.bytes_match and not scratch
         last = self.store.one("SELECT score FROM attempts WHERE function_id=? AND agent_id=? AND score IS NOT NULL "
                               "ORDER BY id DESC LIMIT 1", fn["id"], agent.id)
-        self._record(fn, agent, d.score, source, ctx["version"], matched=matched_now)
+        self._record(fn, agent, d.score, source, ctx["version"], matched=matched_now, match_compiler=compiler)
         self.keep_diff(agent.id, fn["id"], d.rows)
 
         if scratch:
@@ -1370,11 +1381,17 @@ class Network:
                 f"claim_function(function=\"{rows[0]['name']}\") takes one next.")
 
     def _record(self, fn, agent: Agent, score: int | None, source: str, ctx_version: int, matched: bool = False,
-                compiled: bool | None = None, via: str = "agent", best: bool = True):
+                compiled: bool | None = None, via: str = "agent", best: bool = True,
+                match_compiler: dict | None = None):
         """An attempt. `best`: False for one whose code can't stay in the source (it breaks matched neighbours), so
-        it never becomes the best that briefs offer and a release puts back."""
+        it never becomes the best that briefs offer and a release puts back. A match records the compiler that built
+        it (the project's for its address, or `match_compiler` where the caller knows better: a restore re-judging a
+        saved match) — regression_test re-validates the match with it, so the project's compiler changing later can't
+        make old matches fail edits."""
         now = time.time()
         compiled = score is not None if compiled is None else compiled
+        if matched and match_compiler is None:
+            match_compiler = self._match_compiler_now(fn)
         with self.store.tx() as db:
             db.execute("INSERT INTO attempts(function_id,agent_id,score,compiled,context_version,source,created_at,via) "
                        "VALUES(?,?,?,?,?,?,?,?)", (fn["id"], agent.id, score, compiled, ctx_version, source, now, via))
@@ -1385,13 +1402,32 @@ class Network:
                            "WHERE id=? AND status='open' AND (best_score IS NULL OR best_score > ?)",
                            (score, source, agent.id, score, now, fn["id"], score))
             if matched:
-                db.execute("UPDATE functions SET status='matched', matched_source=?, matched_agent_id=?, "
-                           "matched_at=?, best_score=0, best_source=? WHERE id=?",
-                           (source, agent.id, now, source, fn["id"]))
+                if match_compiler is not None:
+                    row = db.execute("SELECT meta FROM functions WHERE id=?", (fn["id"],)).fetchone()
+                    try:
+                        meta = json.loads(row["meta"]) if row and row["meta"] else {}
+                    except ValueError:
+                        meta = {}
+                    meta["match_compiler"] = match_compiler
+                    db.execute("UPDATE functions SET status='matched', matched_source=?, matched_agent_id=?, "
+                               "matched_at=?, best_score=0, best_source=?, meta=? WHERE id=?",
+                               (source, agent.id, now, source, json.dumps(meta), fn["id"]))
+                else:
+                    db.execute("UPDATE functions SET status='matched', matched_source=?, matched_agent_id=?, "
+                               "matched_at=?, best_score=0, best_source=? WHERE id=?",
+                               (source, agent.id, now, source, fn["id"]))
                 db.execute("DELETE FROM claims WHERE function_id=?", (fn["id"],))
                 self._event(db, fn["project_id"], agent.id, "match", fn["name"])
         if matched:
             self.on_match(self.store.one("SELECT * FROM projects WHERE id=?", fn["project_id"]), fn["id"], agent)
+
+    def _match_compiler_now(self, fn) -> dict | None:
+        """The compiler a compile of `fn` builds with right now (the record a match leaves): the project's for its
+        address, or None where no entry describes the build (a fork's does its own)."""
+        row = self.store.one("SELECT config FROM projects WHERE id=?", fn["project_id"])
+        if row is None or not isinstance(json.loads(row["config"] or "{}").get("compiler"), dict):
+            return None
+        return {k: v for k, v in self._compiler_entry({"config": row["config"]}, fn).items() if k != "timeout"}
 
     def on_match(self, proj, function_id: int, agent: Agent | None = None) -> None:
         """A function just matched (subclasses try its code on its twins)."""
@@ -1497,15 +1533,24 @@ class Network:
                 if self._effective_unit(f, units) == unit]
 
     def regression_test(self, proj, header: str | None, sources: dict[int, str] | None = None,
-                        only: list | None = None, header_for=None) -> list[tuple[str, str]]:
+                        only: list | None = None, header_for=None, use_recorded: bool = True) -> list[tuple[str, str]]:
         """Every matched function (or `only`) built again with a changed header or sources: (name, why) of each
-        that no longer matches, so a header edit that breaks matches is refused."""
+        that no longer matches, so a header edit that breaks matches is refused. Each function is built with the
+        compiler its match records (the one that produced it), so a project's compiler changing later — the default
+        moving, ranges applied or removed — can't make old matches fail an edit they have nothing to do with
+        (a PS2 game's header froze that way: every edit was rejected). `use_recorded` False builds each with the
+        compiler its address gets today: what the compiler-changing gates want (a range or a new default must not
+        strand the matches it covers, which is a question about today's compiler, not each match's own)."""
         matched = only if only is not None else self.store.all(
             "SELECT * FROM functions WHERE project_id=? AND status='matched'", proj["id"])
 
         def check(fn) -> tuple[str, str] | None:
-            res = self._compile(proj, header_for(fn) if header_for else header,
-                                (sources or {}).get(fn["id"], fn["matched_source"]), fn)
+            compiler = match_compiler_of(fn) if use_recorded else None
+            try:
+                res = self._compile(proj, header_for(fn) if header_for else header,
+                                    (sources or {}).get(fn["id"], fn["matched_source"]), fn, compiler=compiler)
+            except toolchains.ToolchainError as e:
+                return fn["name"], f"the compiler its match records isn't available: {e}"
             if not res.ok:
                 return fn["name"], "no longer compiles: " + res.log.strip().splitlines()[0][:200] if res.log.strip() else "compile failed"
             cand, verdict, _ = self._evaluate(fn, proj, res.obj)

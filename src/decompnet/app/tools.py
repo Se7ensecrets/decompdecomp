@@ -71,7 +71,9 @@ one claim; one function back is normal.)
    for a convention every agent on this game should know (it reaches them once a model other than yours agrees).
    Right C that can't match because the project's compiler or flags look wrong? search_flags(function) tries
    its compiler's flags at once (flags="..." only the ones you name), try_compiler(...) other compilers; then
-   suggest(...) what matches to the user.
+   suggest(...) what matches to the user. Edits rejected because long-matched functions "no longer match" after
+   a compiler change? record_match_compilers re-records which compiler each match was built with (the project's
+   history proposes, a compile verifies), and the header takes edits again.
 5. compile_and_diff says when to move on ({budget}): then
    release_function with precise notes (what you tried, what is left) and claim the next one. Before
    that, compile the next step instead of releasing. Needs another function done first (a callee, an inlined
@@ -313,6 +315,23 @@ def _add_note(net: RomNetwork, agent: Agent, slug: str, text: str, function: str
     return net.add_note(agent, slug, text, function)
 
 
+def _record_match_compilers(net: RomNetwork, slug: str) -> str:
+    """Start (or report) the background re-record of the matches' compilers: which compiler built each match that
+    predates the record, so it validates with that one and a compiler change can't freeze the header again."""
+    state = net.start_recording_match_compilers(slug)
+    if state["state"] == "running":
+        return (f"Recording which compiler built each matched function that predates the record, in the background"
+                f" ({state['recorded']} of {state['total']} recorded so far"
+                + ("" if state["total"] else "; the count arrives as it starts") + "). Call again in a while for "
+                "progress: each match's C is built once per candidate compiler, and a match is recorded only when "
+                "one reproduces its bytes.")
+    if state["state"] == "error":
+        return f"❌ recording the matches' compilers failed: {state['error']}"
+    return (f"Recorded the compiler {state['recorded']} of {state['total']} matched function(s) were built with"
+            + (f"; {state['left']} left unrecorded (no candidate reproduced their bytes)" if state["left"] else "")
+            + ". edit_context validates each match with its own compiler from here on.")
+
+
 HANDLERS: dict[str, Callable[..., str]] = {
     "project_info": lambda net, agent, slug: project_info(net, slug),
     "claim_function": lambda net, agent, slug, function="", strategy="", count=1:
@@ -353,6 +372,7 @@ HANDLERS: dict[str, Callable[..., str]] = {
     "tidy_done": lambda net, agent, slug, unit, summary: net.readability.tidy_done(agent, slug, unit, summary),
     "suggest": lambda net, agent, slug, text, compiler="", flags="", function="", ranges="", source="":
         net.suggest(agent, slug, text, compiler, flags, function or None, ranges, source),
+    "record_match_compilers": lambda net, agent, slug: _record_match_compilers(net, slug),
     "try_compiler": lambda net, agent, slug, function, compiler, flags="", source="":
         net.try_compiler(agent, slug, function, compiler, flags, source),
     "search_notes": lambda net, agent, slug, query: net.search_notes(slug, query),
@@ -375,7 +395,7 @@ READ_ONLY = frozenset({"project_info", "get_function", "last_diff", "get_context
                        "guess_struct", "compiler_map", "list_functions", "search_flags", "search_notes",
                        "find_similar", "guide", "read_file", "search_code", "file_status", "standins_for", "function_brief"})
 
-ROM_ONLY = {"get_context", "edit_context", "split_function", "redraft", "search_flags"}
+ROM_ONLY = {"get_context", "edit_context", "split_function", "redraft", "search_flags", "record_match_compilers"}
 FORK_ONLY = {"read_file", "search_code", "edit_file", "file_status", "split_file", "join_functions", "tidy_done",
              "standins_for", "function_brief", "compile_patch", "try_recipes"}
 LTCG_ONLY = {"standins_for"}  # only projects of games built with link-time code generation have harness/ files
@@ -737,6 +757,14 @@ def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]])
         """
         return await run(ctx, "suggest", text=text, compiler=compiler, flags=flags, function=function, ranges=ranges,
                          source=source)
+
+    @mcp.tool(meta=ALWAYS_LOAD)
+    async def record_match_compilers(ctx: Context) -> str:
+        """Record which compiler built each matched function that predates the record (a project whose compiler
+        changed under its matches: its header froze, because every old match was re-validated against the new
+        compiler). The project's history proposes each match's compiler and a compile verifies it. Runs in the
+        background: call again for progress. Once matches carry their compiler, edit_context accepts edits again."""
+        return await run(ctx, "record_match_compilers")
 
     @mcp.tool(meta=ALWAYS_LOAD)
     async def try_compiler(ctx: Context, function: str, compiler: str, flags: str = "", source: str = "") -> str:

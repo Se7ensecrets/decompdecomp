@@ -249,6 +249,10 @@ def _manifest(files: dict[str, str], cfg: dict, known_names=()) -> dict:
             if f"src/{saves._source_file(name)}" in files:
                 functions[name] = {"vram": info["vram"], "matched_by": previous.get("matched_by", ""),
                                    "readable": previous.get("readable", False)}
+                recorded = previous.get("compiler")  # the compiler the match was built with: restore judges it there
+                if (isinstance(recorded, dict) and isinstance(recorded.get("toolchain"), str)
+                        and isinstance(recorded.get("flags"), list) and all(isinstance(f, str) for f in recorded["flags"])):
+                    functions[name]["compiler"] = recorded
             elif f"best/{saves._source_file(name)}" in files:
                 functions[name] = {"vram": info["vram"], "best_by": previous.get("best_by", "")}
         manifest["functions"] = functions

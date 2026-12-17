@@ -1345,7 +1345,7 @@ def test_your_own_try_in_the_gui_is_not_held_to_an_agents_compile_limit(app, mon
             db.execute("INSERT INTO attempts(function_id,agent_id,score,compiled,context_version,source,created_at) "
                        "VALUES(?,?,NULL,0,1,'int func_0(){}',?)", (fn["id"], you.id, time.time()))
     built = []
-    monkeypatch.setattr(network.Network, "attempt", lambda self, agent, name, source, project=None: (
+    monkeypatch.setattr(network.Network, "attempt", lambda self, agent, name, source, project=None, compiler=None: (
         built.append((agent.name, name)) or {"text": "❌ COMPILE ERROR (context v1)\nfunc_0.c:1: error",
                                             "score": None, "matched": False}))
     response = client.post("/api/try", headers={"X-Decomp": "1"},

@@ -29,6 +29,7 @@ from pathlib import Path
 from .. import scoring
 from ..forks.project import ForkProject
 from ..network import GAME_CODE, IN_BUILD, Agent, NetworkError, minutes_left
+from ..project import match_compiler_of
 
 CLAIM_SECONDS = 30 * 60
 # The order polishing takes functions in (starred ones first): SMALL_INSNS to BIG_INSNS biggest first, where the logic
@@ -309,7 +310,9 @@ class Readability:
                 return res["text"]
             return self._readable(proj, fn, agent, source)
         ctx = self.net._context(proj["id"], fn["unit"])
-        result = self.net._compile(proj, ctx["header"], source, fn)
+        # the rewrite must reproduce the match, which the compiler that produced it defines: with today's compiler
+        # the polish of a match from another era would never come out equal (the same freeze the header edits hit)
+        result = self.net._compile(proj, ctx["header"], source, fn, compiler=match_compiler_of(fn))
         if not result.ok:
             self.net._record(fn, agent, None, source, ctx["version"])  # its compiles count, as a decompiling one's
             return f"❌ COMPILE ERROR: the matching C stays.\n{result.log.strip()}"
