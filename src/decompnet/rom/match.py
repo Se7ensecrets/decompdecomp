@@ -119,6 +119,14 @@ def target_from_split(fn: RomFunction, resolve: Callable[[str], int | None], big
                 if addr is None:
                     addr = ((ln.vram + 4) & 0xF0000000) | ((ln.word & 0x03FFFFFF) << 2)
             relocs.append((off, R_MIPS_26, addr))
+        elif gp and ln.word >> 26 in _WIDTH and (ln.word >> 21) & 0x1F == 28 \
+                and all(r[0] != off for r in relocs):
+            # a $gp-relative load or store the splitter shows as a bare number (it couldn't symbolize the small-data
+            # address): the address is $gp plus the signed offset, and the diff needs it named on both sides — the
+            # candidate's own %gp_rel reference renders symbolically, and an unnamed target row read as the raw
+            # number scored an operand difference for bytes that matched (a PS2 crew's eight flag-leaf twins sat at
+            # 78.3% on this alone)
+            relocs.append((off, R_MIPS_GPREL16, (gp + mips.signed_immediate(ln.word & 0xFFFF)) & 0xFFFFFFFF))
     return RomTarget(fn.name, fn.vram, code, relocs, big_endian, gp)
 
 
