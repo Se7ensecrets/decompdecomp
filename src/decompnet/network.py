@@ -1148,18 +1148,26 @@ class Network:
         return self.attempt(agent, function, source, project)["text"]
 
     def _designated_note(self, proj, fn) -> str:
-        """When the function sits in an applied compiler range, what the judge built it with, as a line for the
-        score: an agent comparing the judge's score with try_compiler's needs to know the judge pinned the range's
-        recorded compiler and flags (a PS2 crew measured the judge 30-50 points below try_compiler on identical C
-        and spent rounds on the difference before the two lines said which compiler each built with)."""
+        """What the judge built this function with, as a line for the score: an agent comparing the judge's score
+        with try_compiler's needs to know which compiler and flags each built with. In a game that mixes compilers
+        the trap is an address no applied range covers — the judge builds it with the project's compiler, and a
+        try_compiler probe under another compiler reads as the judge disagreeing (a PS2 crew measured the judge
+        30-50 points below try_compiler on identical C and spent rounds on the difference before the two replies
+        said which compiler each built with). A single-compiler game has nothing to mislead: no line."""
         cfg = json.loads(proj["config"])
-        ranged = next((r for r in cfg.get("compiler_ranges") or []
-                       if fn["vram"] is not None and r["start"] <= fn["vram"] < r["end"]), None)
-        if ranged is None or "compiler" not in cfg:
+        ranges = cfg.get("compiler_ranges") or []
+        if not ranges or "compiler" not in cfg:
             return ""
         from . import consoles
-        label = f"{consoles.compiler_name(ranged['toolchain'])} {' '.join(ranged['flags'])}".strip()
-        return f"Built with {label}, this address range's compiler."
+        ranged = next((r for r in ranges
+                       if fn["vram"] is not None and r["start"] <= fn["vram"] < r["end"]), None)
+        if ranged is not None:
+            label = f"{consoles.compiler_name(ranged['toolchain'])} {' '.join(ranged['flags'])}".strip()
+            return f"Built with {label}, this address range's compiler."
+        label = f"{consoles.compiler_name(cfg['compiler']['toolchain'])} " \
+                f"{' '.join(cfg['compiler'].get('flags', []))}".strip()
+        return (f"Built with {label}, the project's compiler: no applied range covers this address, so if another "
+                "compiler built it, the judge can't see that (try_compiler can; suggest the range).")
 
     def attempt(self, agent: Agent, function: str, source: str, project: str | None = None,
                 compiler: dict | None = None) -> dict:

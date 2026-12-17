@@ -862,7 +862,23 @@ class CompilerMixin:
             self.rangechecks.tried(proj, fn, tc, flag_list, source, True)
             return (f"{what}: MATCHES the game byte for byte. Suggest it: suggest(compiler=\"{tc}\", flags=\"{' '.join(flag_list)}\", "
                     f"function=\"{fn['name']}\", ranges=<the address range it built>, source=<this C>)")
-        return f"{what}: score {d.score} ({d.percent:.1f}%), not a match\n{d.render(context=1, max_rows=40)}"
+        return (f"{what}: score {d.score} ({d.percent:.1f}%), not a match\n{d.render(context=1, max_rows=40)}"
+                + self._uncovered_note(proj, fn))
+
+    def _uncovered_note(self, proj, fn) -> str:
+        """In a game that mixes compilers, an address no applied range covers is judged by the project's compiler:
+        say so, or this probe under another compiler reads as the judge disagreeing with it (a PS2 crew measured the
+        judge 60 points below this tool on identical C for rounds, the judge all along building with a different
+        compiler). A single-compiler game has nothing to mislead."""
+        cfg = self.cfg(proj)
+        ranges = cfg.get("compiler_ranges") or []
+        if not ranges or "compiler" not in cfg or (fn["vram"] is not None and any(
+                r["start"] <= fn["vram"] < r["end"] for r in ranges)):
+            return ""
+        own = cfg["compiler"]
+        label = f"{consoles.compiler_name(own['toolchain'])} {' '.join(own.get('flags', []))}".strip()
+        return (f"\nNo applied range covers this address: compile_and_diff builds it with {label} (the project's "
+                "compiler) and scores that. If this probe's compiler is the game's, suggest the range.")
 
     def flag_variants(self, toolchain: str, base: list[str], more: tuple[str, ...] = ()) -> list[list[str]]:
         """The flags worth trying for a function on this compiler: its optimisation levels, small data on and off

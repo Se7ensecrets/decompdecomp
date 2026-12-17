@@ -98,3 +98,51 @@ def test_compiler_config_carries_the_settings_through(tmp_path):
     assert built.sandbox == "none"
     assert built.include_dirs == (str(root / "include"),)
     assert built.ro_paths == (str(root / "vendor"),)
+
+
+def test_an_uncovered_address_in_a_mixed_game_says_what_the_judge_builds_with(tmp_path):
+    """func_00160CB0, rounds of it: the judge built with the project's EE-GCC 3.2 while try_compiler probed
+    CodeWarrior, and the 60-point gap read as a pipeline mystery — no applied range covered the address, and
+    neither reply said which compiler it had used."""
+    net, pid = _game(tmp_path, [("f", 10, "open")])
+    fn = net.store.one("SELECT * FROM functions WHERE name='f'")
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET vram=? WHERE name='f'", (0x2000,))
+        db.execute("UPDATE projects SET config=? WHERE id=?",
+                   (json.dumps({**_project_config(), "compiler_ranges": [
+                       {"start": 0x1000, "end": 0x1010, "toolchain": "mwcps2-3.0.1",
+                        "flags": ["-O3", "-sdatathreshold", "0"]}]}), pid))
+    proj = net.store.one("SELECT * FROM projects WHERE id=?", pid)
+    fn = net.store.one("SELECT * FROM functions WHERE name='f'")
+    note = net._designated_note(proj, fn)
+    assert "EE-GCC 3.2" in note and "the project's compiler" in note and "no applied range covers" in note
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET vram=? WHERE name='f'", (0x1000,))
+    fn = net.store.one("SELECT * FROM functions WHERE name='f'")
+    assert "this address range's compiler" in net._designated_note(proj, fn)
+
+
+def test_try_compiler_says_what_the_judge_would_build_with(tmp_path, monkeypatch):
+    from decompnet.app.engine import RomNetwork
+    from decompnet.scoring import DiffResult
+
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    config = {"kind": "rom", "platform": "ps2",
+              "compiler": {"toolchain": "ee-gcc-3.2", "flags": ["-O2", "-G0"]},
+              "compiler_ranges": [{"start": 0x1000, "end": 0x1010, "toolchain": "mwcps2-3.0.1",
+                                   "flags": ["-O3", "-sdatathreshold", "0"]}]}
+    with net.store.tx() as db:
+        pid = db.execute("INSERT INTO projects(slug,name,description,arch,big_endian,root,config) "
+                         "VALUES('game','Game','','mips',0,?,?)",
+                         (str(tmp_path), json.dumps(config))).lastrowid
+        db.execute("INSERT INTO functions(project_id,name,vram,size,n_insns,status,unit) VALUES(?,?,?,?,?,'open','')",
+                   (pid, "f", 0x2000, 40, 10))
+    agent, _ = net.local_agent("a")
+    monkeypatch.setattr(net, "_judge_with",
+                        lambda *args, **kwargs: (False, DiffResult(50, 100, [], False), ""))
+    said = net.try_compiler(agent, "game", "f", "mwcps2-3.0.1", "-O3 -sdatathreshold 0", source="int f(){return 1;}")
+    assert "No applied range covers this address" in said and "EE-GCC 3.2 -O2 -G0" in said
+    net._update_cfg("game", lambda cfg: cfg["compiler_ranges"].append(
+        {"start": 0x2000, "end": 0x2010, "toolchain": "mwcps2-3.0.1", "flags": ["-O3", "-sdatathreshold", "0"]}))
+    said = net.try_compiler(agent, "game", "f", "mwcps2-3.0.1", "-O3 -sdatathreshold 0", source="int f(){return 1;}")
+    assert "No applied range covers" not in said
