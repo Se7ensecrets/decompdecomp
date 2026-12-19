@@ -4,6 +4,7 @@ worker holding its run lock and nothing in the log). The wait is bounded now, th
 that fails survives to log it.
 """
 
+import io
 import json
 import subprocess
 import sys
@@ -120,3 +121,45 @@ def test_stopping_a_process_tree_survives_a_hung_taskkill(tmp_path, monkeypatch)
             proc.kill()
     assert time.monotonic() - started < 30, "stop_process_tree waited on a hung taskkill"
     assert proc.poll() is not None, "the process survived the stop"
+
+
+def test_a_wsl_run_survives_a_pipe_nobody_closes(monkeypatch, tmp_path):
+    """subprocess.run's timeout path killed wsl.exe and then read its pipes with no timeout at all: pipes the WSL
+    host processes keep open after a wedged session held that read for ever, and with it the range-check worker's
+    run lock (the stall came back on the fixed build right after a burst of -O3,p checks). Every wait in wsl.run is
+    bounded now: stop the process, drain for a moment, close the pipes, and raise the timeout."""
+    import decompnet.wsl as wsl_module
+    from decompnet import hostenv
+
+    monkeypatch.setattr(wsl_module, "_mount", "/mnt/")  # no real WSL in the test
+    stops = []
+    monkeypatch.setattr(hostenv, "stop_process_tree", lambda proc: stops.append(proc))
+
+    class DeadPipeProc:
+        """wsl.exe gone, its output pipes held open by an orphan."""
+
+        def __init__(self):
+            self.args = ["wsl", "-e", "sh", "script"]
+            self.returncode = None
+            self.stdout, self.stderr = io.BytesIO(), io.BytesIO()  # pipes an orphan keeps open
+            self.calls: list = []
+
+        def communicate(self, timeout=None):
+            self.calls.append(timeout)
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired(self.args, timeout)  # still running: the caller's timeout
+            if timeout is None:
+                time.sleep(60)  # the old code waited here for ever
+            return b"", b""
+
+        def kill(self):
+            self.returncode = -9
+
+    proc = DeadPipeProc()
+    monkeypatch.setattr(wsl_module.subprocess, "Popen", lambda *a, **kw: proc)
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        wsl_module.run(["mwccps2"], tmp_path, 0.5)
+    assert time.monotonic() - started < 30, "wsl.run waited on a pipe nobody will close"
+    assert stops == [proc], "the process was never stopped"
+    assert None not in proc.calls, "an unbounded read remains in wsl.run"

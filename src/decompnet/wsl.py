@@ -25,6 +25,7 @@ import time
 from pathlib import Path, PureWindowsPath
 
 INSTALL = "In PowerShell as administrator: wsl --install (then restart Windows and open Ubuntu once to finish)"
+DRAIN_SECONDS = 2  # after wsl.exe is stopped, how long what's left of its output may take to arrive
 _lock = threading.Lock()
 _status: tuple[bool, str, float] | None = None
 _mount: str | None = None
@@ -195,13 +196,39 @@ def run(argv: list[str], cwd: Path, timeout: float, *, outputs: list[str] | None
             f.write(body.encode())  # LF line ends, whatever the platform
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         if check_cancel is None:
-            res = subprocess.run([exe() or "wsl", "-e", "sh", path(script)], capture_output=True, timeout=timeout,
-                                 stdin=subprocess.DEVNULL, creationflags=flags)
+            res = _bounded_run([exe() or "wsl", "-e", "sh", path(script)], timeout, flags)
         else:
             res = _cancellable_script(script, timeout, flags, check_cancel)
     finally:
         os.unlink(script)
     return subprocess.CompletedProcess(res.args, res.returncode, _text(res.stdout), _text(res.stderr))
+
+
+def _bounded_run(argv: list[str], timeout: float, flags: int) -> subprocess.CompletedProcess:
+    """Run wsl.exe with a hard ceiling on every wait. subprocess.run(timeout=...) would do most of this, but its
+    timeout path kills the process and then calls communicate() with no timeout: when wsl.exe dies and its output
+    pipes stay open (the WSL host processes hold them after a wedged session), that read blocks for ever — and a
+    caller with no cancel check (the range-check worker) held its run lock until the app was restarted."""
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            creationflags=flags)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired as error:
+        from .hostenv import stop_process_tree
+
+        stdout, stderr = error.stdout or b"", error.stderr or b""
+        stop_process_tree(proc)
+        try:  # what the process wrote before it was stopped, for a moment; a pipe its orphan keeps open must not
+            more_out, more_err = proc.communicate(timeout=DRAIN_SECONDS)  # hold the caller for good
+            stdout, stderr = stdout or more_out, stderr or more_err
+        except subprocess.TimeoutExpired:
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr) from error
 
 
 def _cancellable_script(script: str, timeout: float, flags: int, check) -> subprocess.CompletedProcess:
