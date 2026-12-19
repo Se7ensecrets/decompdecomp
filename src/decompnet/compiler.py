@@ -7,6 +7,7 @@ every match is produced here, on the coordinator, with the project's pinned tool
 from __future__ import annotations
 
 import contextvars
+import logging
 import os
 import re
 import shutil
@@ -20,6 +21,8 @@ from pathlib import Path
 
 from decompnet.hostenv import NO_WINDOW
 
+_log = logging.getLogger(__name__)
+
 from . import limits, linuxvm, wsl
 
 MAX_SOURCE_BYTES = 64 * 1024
@@ -27,6 +30,7 @@ MAX_SOURCE_BYTES = 64 * 1024
 # concurrency cap, so a hostile submission can't take the host down with it.
 LIMITS = ["--as=2147483648", "--cpu=30", "--fsize=67108864"]
 _SLOTS = threading.BoundedSemaphore(max(2, (os.cpu_count() or 4) - 1))
+SLOT_WAIT_SECONDS = 300  # the longest a compile may wait for a slot: past it, the compile fails instead
 _CANCEL_CHECK = contextvars.ContextVar("compiler_cancel_check", default=None)
 
 
@@ -142,7 +146,10 @@ def _exec(cfg: CompilerConfig, work: Path, argv: list[str], timeout: float, cwd:
             return subprocess.CompletedProcess(argv, 1, '', str(error))
     if _sandbox_mode(cfg) == "wsl":
         check = _CANCEL_CHECK.get()
-        return wsl.run(argv, cwd or work, timeout, **stage, **({"check_cancel": check} if check else {}))
+        # the WSL path gets the same overall cap as the native one: a project's own generous timeout must not hold
+        # a slot past the limit a wedged compile would hold it for anyway
+        return wsl.run(argv, cwd or work, min(timeout, limits.compiler_time_limit()),
+                       **stage, **({"check_cancel": check} if check else {}))
     # in the work folder, never in the app's own: KMC GCC's assembler (binutils 2.6) can't read its input when the
     # current directory is / ("Bad file descriptor"), as it can be for a program its launcher starts
     check = _CANCEL_CHECK.get()
@@ -250,11 +257,24 @@ def _compile_as(cfg: CompilerConfig, work: Path, root: str, source: str, ext: st
     argv = [a.replace("{include}", subst["{include}"]) for a in argv]
     (work / "func.o").unlink(missing_ok=True)
     try:
-        # A restore must also be cancellable while other jobs occupy every compiler slot.
+        # A restore must also be cancellable while other jobs occupy every compiler slot. The wait for a slot is
+        # bounded: a compile whose WSL session was wedged can hold its slot for good (its kill couldn't stop it),
+        # and a caller with no cancel check (the range-check worker) would then wait for ever, silently, holding
+        # its own run lock — the app's checks stall until a restart. Failing the compile sheds the load instead.
         check = _CANCEL_CHECK.get()
+        deadline = time.monotonic() + max(SLOT_WAIT_SECONDS, 4 * cfg.timeout)
+        warned_at: float | None = None
         while not _SLOTS.acquire(timeout=0.1):
             if check:
                 check()
+            now = time.monotonic()
+            if now >= deadline:
+                return CompileResult(False, None, f"no compiler slot free within {SLOT_WAIT_SECONDS}s: a compile "
+                                                  f"is stuck (its log says what it was building)")
+            if warned_at is None and now >= deadline - max(SLOT_WAIT_SECONDS, 4 * cfg.timeout) + 30:
+                warned_at = now  # one warning, 30 s into the wait
+                _log.warning("all compiler slots are busy; waiting (a wedged WSL session holds its slot until its "
+                            "timeout kills it)")
         try:
             if check:
                 check()

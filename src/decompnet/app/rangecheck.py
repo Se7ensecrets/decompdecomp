@@ -258,7 +258,11 @@ class RangeChecks:
                     if not wanted:
                         self._draining.discard(slug)
                         return
-                self._run(slug, wanted)
+                try:
+                    self._run(slug, wanted)
+                except BaseException:  # noqa: BLE001  _run handles its own failures; one raised while handling
+                    log.exception("the range checks for %s could not run", slug)  # another must not kill this
+                    # thread silently: the queue would stall with nothing in the log to say why
         finally:
             with self._queue_lock:
                 self._draining.discard(slug)
