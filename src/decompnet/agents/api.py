@@ -571,6 +571,11 @@ def api_tool_schemas(fork: bool = False, names: list[str] | None = None) -> list
         "try_compiler": ("Compile a function's C with another compiler and flags, recording nothing: test before suggesting.",
                          s(function=st("function", True), compiler=st("toolchain id", True), flags=st("flags"),
                            source=st("the C (default: the best attempt)"))),
+        "apply_compiler_range": ("Apply a confirmed range check's span with the compiler and flags its confirmation "
+                                 "recorded (the re-file of a span another application swallowed). The usual guard "
+                                 "runs; nothing is removed or reopened.",
+                                 s(check=st("the range check's id", True),
+                                   span=st("optional hex sub-span of the check's range, like 0x1000-0x2000"))),
         "search_notes": ("Search notes.", s(query=st("text", True))),
         "find_similar": ("Functions that look like this one, matched ones first, with the best one's source.",
                          s(function=st("function", True), limit=it("how many"))),

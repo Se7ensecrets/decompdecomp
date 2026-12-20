@@ -357,6 +357,44 @@ def test_a_probe_of_a_twin_names_what_the_object_defines(tmp_path):
     assert "it defines something_else" in log and f"Name your definition {fn['name']}" in log
 
 
+def test_a_range_applied_with_string_flags_still_guards_its_matches(tmp_path):
+    """An API caller's flags arrive as one string ("-O2 -G8"); stored whole, the range's {flags} expansion became
+    one argv element per character, so the guard's recompile of the very matches the range was confirming failed
+    and the apply was refused (38 crew re-files died this way). Flags are normalized, and ranges stored with
+    string flags heal on the next application."""
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    slug = net.import_rom(EXE, confirmed=True, log=lambda *_: None)
+    agent = _name_the_game(net, slug, ELF)
+    source = csource.get((GAME / "game.c").read_text(), "abs_s32")
+    assert net.attempt(agent, "abs_s32", source, slug)["matched"]
+    row = net.store.one("SELECT vram, size FROM functions WHERE name='abs_s32'")
+    net.set_compiler_ranges(slug, [[row["vram"], row["vram"] + row["size"]]], "ee-gcc-2.96", "-O2 -G8")
+    entry = next(r for r in net.overview(slug)["compiler_ranges"] if r["start"] == row["vram"])
+    assert entry["flags"] == ["-O2", "-G8"]
+
+
+def test_apply_compiler_range_refiles_a_confirmed_check(tmp_path):
+    """The crew's re-file goes through MCP: a confirmed check's span re-applies with its own compiler and flags,
+    the guard runs as usual, and nothing is removed or reopened."""
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    slug = net.import_rom(EXE, confirmed=True, log=lambda *_: None)
+    agent = _name_the_game(net, slug, ELF)
+    source = csource.get((GAME / "game.c").read_text(), "abs_s32")
+    assert net.attempt(agent, "abs_s32", source, slug)["matched"]
+    row = net.store.one("SELECT vram, size FROM functions WHERE name='abs_s32'")
+    start, end = row["vram"], row["vram"] + row["size"]
+    net._update_cfg(slug, lambda cfg: cfg.setdefault("range_checks", []).append(
+        {"id": 9001, "status": "confirmed", "range": [start, end], "spans": [[start, end]],
+         "toolchain": "ee-gcc-2.96", "flags": ["-O2", "-G8"], "origin": start, "evidence": {}}))
+    said = net.apply_compiler_range(agent, slug, 9001)
+    assert "applied" in said and "range check #9001" in said
+    assert any(r["start"] == start for r in net.overview(slug)["compiler_ranges"])
+    with pytest.raises(NetworkError, match="no range check"):
+        net.apply_compiler_range(agent, slug, 9002)
+    with pytest.raises(NetworkError, match="not inside"):
+        net.apply_compiler_range(agent, slug, 9001, f"0x{start - 16:X}-0x{end:X}")
+
+
 @pytest.mark.parametrize("toolchain", ["ee-gcc-2.96", "ee-gcc-3.2", "mwcps2-2.3.3", "mwcps2-3.0.1"])
 def test_a_function_written_as_a_cpp_method_matches(toolchain, tmp_path):
     """A C++ PS2 game's functions can be written as static class methods. C that compiles stays C; the rest

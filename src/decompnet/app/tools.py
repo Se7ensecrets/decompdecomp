@@ -375,6 +375,8 @@ HANDLERS: dict[str, Callable[..., str]] = {
     "record_match_compilers": lambda net, agent, slug: _record_match_compilers(net, slug),
     "try_compiler": lambda net, agent, slug, function, compiler, flags="", source="":
         net.try_compiler(agent, slug, function, compiler, flags, source),
+    "apply_compiler_range": lambda net, agent, slug, check, span="":
+        net.apply_compiler_range(agent, slug, int(check), span),
     "search_notes": lambda net, agent, slug, query: net.search_notes(slug, query),
     "find_similar": lambda net, agent, slug, function, limit=5: net.find_similar(slug, function, limit),
     "guide": lambda net, agent, slug, topic="": guide_text(topic, net.overview(slug).get("platform")),
@@ -395,7 +397,8 @@ READ_ONLY = frozenset({"project_info", "get_function", "last_diff", "get_context
                        "guess_struct", "compiler_map", "list_functions", "search_flags", "search_notes",
                        "find_similar", "guide", "read_file", "search_code", "file_status", "standins_for", "function_brief"})
 
-ROM_ONLY = {"get_context", "edit_context", "split_function", "redraft", "search_flags", "record_match_compilers"}
+ROM_ONLY = {"get_context", "edit_context", "split_function", "redraft", "search_flags", "record_match_compilers",
+            "apply_compiler_range"}
 FORK_ONLY = {"read_file", "search_code", "edit_file", "file_status", "split_file", "join_functions", "tidy_done",
              "standins_for", "function_brief", "compile_patch", "try_recipes"}
 LTCG_ONLY = {"standins_for"}  # only projects of games built with link-time code generation have harness/ files
@@ -801,6 +804,15 @@ def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]])
             source: the C (default: the function's best attempt)
         """
         return await run(ctx, "try_compiler", function=function, compiler=compiler, flags=flags, source=source)
+
+    @mcp.tool(meta=ALWAYS_LOAD)
+    async def apply_compiler_range(ctx: Context, check: int, span: str = "") -> str:
+        """Apply a confirmed range check's span with the compiler and flags its confirmation recorded: the re-file
+        of a span another application swallowed. The usual guard runs (matched code in the span must still match,
+        or the apply is refused) and nothing is removed or reopened. `span` narrows the apply to a sub-span of the
+        check's confirmed range (hex, like "0x1970E0-0x1971E0"): for spans where another compiler's confirmed code
+        sits inside, apply around it."""
+        return await run(ctx, "apply_compiler_range", check=check, span=span)
 
     @mcp.tool(meta=ALWAYS_LOAD)
     async def search_notes(ctx: Context, query: str) -> str:

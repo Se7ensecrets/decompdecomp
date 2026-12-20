@@ -1006,11 +1006,13 @@ class CompilerMixin:
         suggestions name a whole range to replace or remove, so they keep the replacing."""
         if self.fork_slug(slug):
             raise NetworkError("a fork builds with the project's own compilers and flags")
-        if toolchain:
+        if isinstance(flags, str):  # an API caller's "-O3 -sdatathreshold 0": a string stored whole makes
+            flags = flags.split()  # {flags}'s expansion one argv element per character (compiles build with
+        if toolchain:  # garbage flags, and the guard then refuses matches that are fine)
             cfg = self.cfg(self._project(slug))
             toolchain = toolchains.get(toolchain).id
             flags = flags or consoles.default_flags(cfg, toolchain)
-        flags = flags or []
+        flags = list(flags or [])
 
         before = self.cfg(self._project(slug)).get("compiler_ranges", [])
 
@@ -1022,6 +1024,9 @@ class CompilerMixin:
             return [{**r, "start": s, "end": e} for s, e in parts]
 
         def change(cfg):
+            for r in cfg.get("compiler_ranges", []):  # heal entries an older caller stored with string flags
+                if isinstance(r.get("flags"), str):
+                    r["flags"] = r["flags"].split()
             if split:
                 keep = [part for r in cfg.get("compiler_ranges", []) for part in outside(r)]
             else:
@@ -1061,6 +1066,32 @@ class CompilerMixin:
                         if toolchain else f"the project's compiler again for {where}")
         return reopened
 
+    def apply_compiler_range(self, agent: Agent, slug: str, check: int, span: str = "") -> str:
+        """Re-apply a confirmed range check's span with the compiler and flags its confirmation recorded (the re-file
+        of a span another application swallowed): the usual guard runs, and nothing is removed or reopened. `span`
+        narrows the apply to a sub-span of the check's confirmed range (hex, like "0x1970E0-0x1971E0"): for spans
+        where another compiler's confirmed code sits inside, apply around it."""
+        proj = self._project(slug)
+        c = next((c for c in self.cfg(proj).get("range_checks", []) if c["id"] == check), None)
+        if c is None:
+            raise NetworkError(f"no range check #{check} in this project")
+        if c.get("audit"):
+            raise NetworkError(f"#{check} is an audit: the user decides its range")
+        if c.get("status") != "confirmed":
+            raise NetworkError(f"#{check} is {c.get('status')}, not confirmed")
+        start, end = c["range"]
+        if span.strip():
+            try:
+                a, b = (int(x, 16) for x in span.replace("–", "-").split("-"))
+            except ValueError:
+                raise NetworkError(f"can't read span {span!r}: hex like 0x1000-0x2000") from None
+            if not (start <= a < b <= end):
+                raise NetworkError(f"{span} is not inside #{check}'s 0x{start:X}-0x{end:X}")
+            start, end = a, b
+        self.set_compiler_ranges(slug, [[start, end]], c["toolchain"], list(c.get("flags") or []))
+        return (f"applied 0x{start:X}-0x{end:X} {consoles.compiler_name(c['toolchain'])} "
+                f"{' '.join(c.get('flags') or [])} (range check #{check})")
+
     def _reopen(self, proj, names: list[str], why: str) -> list[str]:
         """Matched functions open again: their matching C becomes their best attempt, scored with the compiler they're
         built with now, so the next agent starts from it. Returns the ones it opened."""
@@ -1085,6 +1116,8 @@ class CompilerMixin:
         across the game, or nothing changes."""
         if self.fork_slug(slug):
             raise NetworkError("a fork builds with the project's own compilers and flags")
+        if isinstance(flags, str):
+            flags = flags.split()
         proj = self._project(slug)
         tc = toolchains.get(toolchain)
         cfg = json.loads(proj["config"])  # a copy of its own: changed below
