@@ -1215,8 +1215,9 @@ class Network:
         cand, verdict, problems = self._evaluate(fn, proj, result.obj)
         if cand is None:
             self._record(fn, agent, None, source, ctx["version"])
-            text = (f"❌ Compiled, but the object has no function named `{fn['name']}`. "
-                    f"Define it with exactly that name (non-static).")
+            why = ("; ".join(problems) if problems else
+                   f"the object has no function named `{fn['name']}`. Define it with exactly that name (non-static).")
+            text = "❌ Compiled, but " + why[0].lower() + why[1:]
             self.remember_compile(key, agent, fn, text, None)
             return {"text": text + self.stall_note(fn["id"], agent.id), "score": None, "matched": False}
         d = scoring.diff(self._target_obj(fn, proj), cand)

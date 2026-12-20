@@ -708,6 +708,8 @@ class Twins:
         if res.get("score") is None:
             lines = [ln.strip(" #") for ln in (res.get("text") or "").splitlines()
                      if re.search(r"undefined|undeclared|expected|illegal|redefin|not a |declaration|conversion", ln)]
+            if not lines:
+                lines = (res.get("text") or "").strip().splitlines()
             return (lines[0] if lines else "it didn't build")[:WHY_CHARS]
         return (res.get("text") or "").splitlines()[0][:WHY_CHARS] if res.get("text") else f"score {res.get('score')}"
 

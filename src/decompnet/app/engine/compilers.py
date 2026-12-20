@@ -1025,10 +1025,18 @@ class CompilerMixin:
             if split:
                 keep = [part for r in cfg.get("compiler_ranges", []) for part in outside(r)]
             else:
-                keep = [r for r in cfg.get("compiler_ranges", [])
-                        if all(r["end"] <= a or r["start"] >= b for a, b in ranges)]
-            if toolchain:
-                keep += [{"start": a, "end": b, "toolchain": toolchain, "flags": flags} for a, b in ranges]
+                keep = []
+                for r in cfg.get("compiler_ranges", []):
+                    if toolchain and r.get("toolchain") == toolchain and list(r.get("flags") or []) == list(flags or []):
+                        # a confirmed range of the same compiler keeps what the new application doesn't cover: two
+                        # confirmations of one compiler for neighbouring spans add up (a second check's narrower
+                        # application used to swallow an overlapping one whole, silently putting its functions back
+                        # on the project's compiler)
+                        keep += outside(r)
+                    elif not any(r["start"] < b and a < r["end"] for a, b in ranges):
+                        keep.append(r)
+                if toolchain:
+                    keep += [{"start": a, "end": b, "toolchain": toolchain, "flags": flags} for a, b in ranges]
             cfg["compiler_ranges"] = sorted(keep, key=lambda r: r["start"])
         self._update_cfg(slug, change)
         proj = self._project(slug)

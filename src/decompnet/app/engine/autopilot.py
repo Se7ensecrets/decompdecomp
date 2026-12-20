@@ -169,9 +169,10 @@ class AutopilotMixin:
             result = self._compile(proj, ctx["header"], source, fn)
             if not result.ok:
                 return {"matched": False, "score": None}
-            cand, verdict, _ = self._evaluate(fn, proj, result.obj)
+            cand, verdict, problems = self._evaluate(fn, proj, result.obj)
             if cand is None:
-                return {"matched": False, "score": None}
+                return {"matched": False, "score": None,
+                        "text": "; ".join(problems) if problems else "the function isn't in what it compiled to"}
             d = scoring.diff(self._target_obj(fn, proj), cand)
             if verdict is not None:
                 d = scoring.DiffResult(0 if verdict else max(1, d.score), d.max_score, d.rows, verdict)

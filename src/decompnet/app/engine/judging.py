@@ -392,9 +392,9 @@ class JudgeMixin:
         result = compile_source(compiler_config(Path(proj["root"]), {"compiler": settings}), header, source)
         if not result.ok:
             return False, None, result.log
-        cand, verdict, _ = self._evaluate(fn, proj, result.obj)
+        cand, verdict, problems = self._evaluate(fn, proj, result.obj)
         if cand is None:
-            return False, None, "the function isn't in what it compiled to"
+            return False, None, "; ".join(problems) or "the function isn't in what it compiled to"
         d = scoring.diff(self._target_obj(fn, proj), cand)
         return (verdict if verdict is not None else d.bytes_match), d, ""
 

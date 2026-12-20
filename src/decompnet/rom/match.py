@@ -479,9 +479,16 @@ class _Linker:
                          f"{'…' if n > 24 else ''}, ROM {rom[:24].hex(' ')}{'…' if n > 24 else ''}")
 
     def run(self) -> LinkResult:
+        from ..elfobj import _function_symbols
+
         fsym = self.function()
         if fsym is None:
-            return LinkResult(None, False, [f"the object has no function named `{self.name}`"])
+            defined = sorted(_function_symbols(self.elf))
+            others = ", ".join(defined[:4]) + (", …" if len(defined) > 4 else "")
+            return LinkResult(None, False, [f"the object has no function named `{self.name}`"
+                                            + (f": it defines {others}. Name your definition {self.name}"
+                                               f" (its twin's C pasted without renaming the definition?)"
+                                               if defined else "")])
         shndx, start, size = fsym
         self.fn_shndx = shndx
         code = self.elf.get_section(shndx).data()[start:start + size]

@@ -324,6 +324,39 @@ def test_a_game_built_with_two_compilers(tmp_path):
     assert row["status"] == "open" and "entity_default_hp" in row["best_source"] and row["best_score"]
 
 
+def test_a_same_compiler_range_application_merges_overlapping_ranges(tmp_path):
+    """Two confirmed ranges of one compiler for neighbouring spans add up: a second, narrower application keeps the
+    first one's uncovered part instead of swallowing it whole (that loss silently put the functions it covered back
+    on the project's compiler, and their probes then scored against the wrong build). A different compiler's range
+    still replaces the ones it overlaps."""
+    if toolchains.installed("mwcps2-3.0.1") is None or toolchains.installed("ee-gcc-3.2") is None:
+        pytest.skip("needs CodeWarrior for PS2 3.0.1 and EE-GCC 3.2 (proprietary)")
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    slug = net.import_rom(EXE, confirmed=True, log=lambda *_: None)
+    lane = ["-O3", "-sdatathreshold", "0"]
+    net.set_compiler_ranges(slug, [[0x1000, 0x2000]], "mwcps2-3.0.1", lane)
+    net.set_compiler_ranges(slug, [[0x1800, 0x3000]], "mwcps2-3.0.1", lane)
+    ranges = [(r["start"], r["end"]) for r in net.overview(slug)["compiler_ranges"]
+              if r["toolchain"] == "mwcps2-3.0.1"]
+    assert ranges == [(0x1000, 0x1800), (0x1800, 0x3000)]  # the first's head survived the second's application
+    net.set_compiler_ranges(slug, [[0x2000, 0x2800]], "ee-gcc-3.2", ["-O2"])
+    ranges = [(r["start"], r["end"], r["toolchain"]) for r in net.overview(slug)["compiler_ranges"]]
+    assert ranges == [(0x1000, 0x1800, "mwcps2-3.0.1"), (0x2000, 0x2800, "ee-gcc-3.2")]
+
+
+def test_a_probe_of_a_twin_names_what_the_object_defines(tmp_path):
+    """A byte-identical twin's C pasted with only the function= argument changed compiles to an object that defines
+    the twin's name: the judge used to answer with a bare "isn't in what it compiled to" and the probe read as
+    unprobeable. Now it says which function the object defines and what to rename."""
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    slug = net.import_rom(EXE, confirmed=True, log=lambda *_: None)
+    proj = net.project_row(slug)
+    fn = net.store.one("SELECT * FROM functions WHERE project_id=? ORDER BY vram LIMIT 1", proj["id"])
+    source = "static int something_else(int x) { return x < 0 ? -x : x; }\n"
+    _, _, log = net._judge_with(proj, fn, "ee-gcc-2.96", ["-O2", "-G8"], source)
+    assert "it defines something_else" in log and f"Name your definition {fn['name']}" in log
+
+
 @pytest.mark.parametrize("toolchain", ["ee-gcc-2.96", "ee-gcc-3.2", "mwcps2-2.3.3", "mwcps2-3.0.1"])
 def test_a_function_written_as_a_cpp_method_matches(toolchain, tmp_path):
     """A C++ PS2 game's functions can be written as static class methods. C that compiles stays C; the rest
