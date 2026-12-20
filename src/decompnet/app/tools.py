@@ -516,6 +516,10 @@ def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]])
     """MCP server for CLI agents. `agent_of` maps a request to (agent, project slug)."""
     mcp = MCPServer(name="decomp", title="decompdecomp", instructions=INSTRUCTIONS, version=__version__)
     heavy_limiter = anyio.CapacityLimiter(16)
+    # A heavy call that queues on the limiter silently is indistinguishable from a wedge from the agent's side:
+    # the request was accepted, so it will wait forever rather than back off and retry later (a crew's probes
+    # piled up server-side until a restart). Bound the wait and say so.
+    heavy_wait_seconds = 90.0
 
     async def run(ctx: Context, name: str, **args) -> str:
         try:
@@ -523,8 +527,26 @@ def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]])
         except NetworkError as e:
             raise ToolError(str(e)) from None
         try:
-            limiter = heavy_limiter if name in HEAVY_TOOLS else None
-            return await anyio.to_thread.run_sync(lambda: _invoke(net, agent, slug, name, args), limiter=limiter)
+            if name not in HEAVY_TOOLS:
+                return await anyio.to_thread.run_sync(lambda: _invoke(net, agent, slug, name, args))
+
+            def work():
+                return _invoke(net, agent, slug, name, args)
+
+            try:
+                with anyio.fail_after(heavy_wait_seconds):
+                    await heavy_limiter.acquire()
+            except TimeoutError:
+                stats = heavy_limiter.statistics()
+                raise ToolError(
+                    f"server busy: all {heavy_limiter.total_tokens} heavy slots are in flight "
+                    f"({stats.borrowed_tokens} running, {stats.waiting_tasks_waiting} queued) and this {name} "
+                    f"waited {heavy_wait_seconds:.0f}s without starting. Wait a minute and retry; a matching "
+                    f"try_compiler legitimately takes minutes (it judges the open checks sharing its compiler).")
+            try:
+                return await anyio.to_thread.run_sync(work)
+            finally:
+                heavy_limiter.release()
         except NetworkError as e:
             raise ToolError(str(e)) from None
 

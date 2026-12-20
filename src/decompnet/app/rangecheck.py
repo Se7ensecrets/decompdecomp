@@ -494,15 +494,36 @@ class RangeChecks:
         """try_compiler on a function: C that matches with an open check's compiler (and not today's) confirms it."""
         if not matched or (fn["n_insns"] or 0) < MIN_INSNS:
             return
-        for c in self._open(proj):
-            if c["toolchain"] == toolchain and c["flags"] == list(flags):
-                cfg = self.net.cfg(proj)
-                own = compiler_for(cfg, fn["vram"])
-                if not self.net._judge_with(proj, fn, own["toolchain"], list(own["flags"]), source)[0]:
-                    c["evidence"][str(fn["vram"])] = "confirmed"
-                    c["status"] = "checking"
-                    self._save(proj, c, f"{fn['name']} matches with it")
-                    self.recheck(proj["slug"], c["id"])
+        cfg = self.net.cfg(proj)
+        matching = [c for c in cfg.get("range_checks", [])
+                    if c["status"] in OPEN and c["toolchain"] == toolchain and c["flags"] == list(flags)]
+        if not matching:
+            return
+        # One judge, one config write: the verdict is the same for every matching check (same function, same
+        # own-compiler judge), and a crew's probe once judged and saved its way through hundreds of open checks
+        # one _update_cfg at a time — minutes inside try_compiler, sixteen of which starved every heavy tool.
+        own = compiler_for(cfg, fn["vram"])
+        if self.net._judge_with(proj, fn, own["toolchain"], list(own["flags"]), source)[0]:
+            return  # the function matches with its own compiler too: nothing here confirms the probe's
+        said = f"{fn['name']} matches with it"
+        vr = str(fn["vram"])
+        ids = {c["id"] for c in matching}
+        by_suggestion = {c["suggestion"]: c["id"] for c in matching}
+
+        def change(c):
+            for old in c.get("range_checks", []):
+                if old["id"] in ids and old["status"] in OPEN:
+                    old.setdefault("evidence", {})[vr] = "confirmed"
+                    old["status"] = "checking"
+                    old["said"] = said
+            for s in c.get("suggestions", []):
+                cid = by_suggestion.get(s["id"])
+                if cid is not None:
+                    s["check"] = f"range check #{cid}: {said}"
+
+        self.net._update_cfg(proj["slug"], change)
+        for cid in sorted(ids):
+            self.recheck(proj["slug"], cid)
 
     def gave_up(self, proj, fn) -> None:
         """An agent released a task: inconclusive (failing says nothing about the compiler); the next neighbour."""
