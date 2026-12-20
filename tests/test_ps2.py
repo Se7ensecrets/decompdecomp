@@ -439,10 +439,16 @@ def test_a_local_alias_declaration_matches_by_address(tmp_path):
     header = re.sub(r"^extern (s32|u32) (g_\w+);", r"\1 \2;", header, flags=re.M)
     agent, _ = net.local_agent("agent-a")
     assert net.edit_context(agent, slug, "", header, "the game's types").startswith("✅")
+    syms = {s.name: s["st_value"] for s in ELFFile(open(ELF, "rb")).get_section_by_name(".symtab").iter_symbols()}
+    for label in ("abs_s32", "entity_collides", "g_entities"):
+        if label in syms:
+            current, offset = net.symbols(net.project_row(slug)["id"]).name_at(syms[label])
+            if current != label:
+                net.rename_symbol(agent, slug, current, label)
     src = csource.get((GAME / "game.c").read_text(), "entity_collides")
     alias = f"func_{addr:08X}_r"
     lines = src.replace("abs_s32(", f"{alias}(").splitlines(keepends=True)
-    brace = next(i for i, l in enumerate(lines) if l.lstrip().startswith("{"))
-    lines.insert(brace + 1, f"    s32 {alias}(s32, s32);\n")
+    brace = next(i for i, l in enumerate(lines) if "{" in l)
+    lines.insert(brace + 1, f"    s32 {alias}(s32);\n")
     res = net.attempt(agent, "entity_collides", "".join(lines), slug)
     assert res["matched"], res["text"]
