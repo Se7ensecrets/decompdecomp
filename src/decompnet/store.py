@@ -288,6 +288,11 @@ class Store:
         self.conn.execute(f"PRAGMA synchronous={SYNCHRONOUS}")
         self.conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES}")
         self.conn.execute("PRAGMA foreign_keys=ON")
+        # The default ~2MB page cache thrashes on large projects: the progress apply loop does tens of thousands
+        # of random point reads and writes over a functions table that runs to hundreds of megabytes, and every
+        # miss is an OS page read inside the one transaction holding the project lock. 64MB keeps the hot rows
+        # resident, which turned that apply from a 10-30 minute burn into a pass.
+        self.conn.execute("PRAGMA cache_size=-65536")
         self.conn.executescript(SCHEMA)
         added = set()
         for table, column, ddl in MIGRATIONS:

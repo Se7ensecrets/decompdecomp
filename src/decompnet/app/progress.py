@@ -1050,7 +1050,8 @@ class Progress:
                 # The layout, the database resets and every applied change are one transaction. An error rolls all
                 # of them back; the folder is written inside it, so a failed apply publishes nothing.
                 with net.store.tx() as db:
-                    rows = db.execute("SELECT id,name,vram,n_insns FROM functions WHERE project_id=?",
+                    rows = db.execute("SELECT id,name,vram,n_insns,status,matched_source,matched_agent_id,"
+                                      "best_source,best_score,best_agent_id FROM functions WHERE project_id=?",
                                       (pid,)).fetchall()
                     for row in rows:
                         changed_source = f"src/{saves._source_file(row['name'])}" in applied_changed
@@ -1058,8 +1059,9 @@ class Progress:
                         keep_backup = False
                         keep_best = False
                         if changed_source or all_code:
-                            old = db.execute("SELECT status,matched_source,matched_agent_id,best_source,best_score,"
-                                             "best_agent_id FROM functions WHERE id=?", (row["id"],)).fetchone()
+                            # The old status fields ride along on the batched SELECT above; a per-row point read
+                            # here was one of the two costs of this loop on large projects (each read cold).
+                            old = row
                             if old["status"] == "matched" and old["matched_source"]:
                                 # An all_code change (a header or the layout) can't be judged yet if the compiler is
                                 # missing or the restore is cancelled. The last match stays as the best attempt until
