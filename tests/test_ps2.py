@@ -421,3 +421,28 @@ def test_a_function_written_as_a_cpp_method_matches(toolchain, tmp_path):
         out = net.export_rom(slug, log=lambda *_: None)  # the export builds them as .cpp, to the same bytes
         assert out["identical"], out["log"]
         assert (Path(out["path"]) / "src" / "cod" / "clamp_s32.cpp").exists(), out.get("fallback")
+
+
+def test_a_local_alias_declaration_matches_by_address(tmp_path):
+    """A callee the header doesn't declare can be declared locally under an alias that spells its address
+    (`func_XXXXXXXX_r`): the linker resolves the alias by that address, so the call's bytes and the diff's
+    name stay the target's — a label the agent invents can't stand between a correct build and its match
+    (a PS2 game's direct-jal family was held back by exactly this: `jal func_002FDA40` vs `jal ?func_002FDA40_r`)."""
+    if not EXE.exists():
+        subprocess.run([sys.executable, str(DEMO / "build.py")], check=True)
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    slug = net.import_rom(EXE, confirmed=True, log=lambda *_: None)
+    addr = {s.name: s["st_value"] for s in ELFFile(open(ELF, "rb")).get_section_by_name(".symtab").iter_symbols()}["abs_s32"]
+    header = (GAME / "game.h").read_text()
+    header = "\n".join(l for l in header.splitlines()
+                       if not l.startswith("#include") and not re.match(r"typedef \w+( \w+)? [su]\d+;|typedef \w+ f\d+;", l))
+    header = re.sub(r"^extern (s32|u32) (g_\w+);", r"\1 \2;", header, flags=re.M)
+    agent, _ = net.local_agent("agent-a")
+    assert net.edit_context(agent, slug, "", header, "the game's types").startswith("✅")
+    src = csource.get((GAME / "game.c").read_text(), "entity_collides")
+    alias = f"func_{addr:08X}_r"
+    lines = src.replace("abs_s32(", f"{alias}(").splitlines(keepends=True)
+    brace = next(i for i, l in enumerate(lines) if l.lstrip().startswith("{"))
+    lines.insert(brace + 1, f"    s32 {alias}(s32, s32);\n")
+    res = net.attempt(agent, "entity_collides", "".join(lines), slug)
+    assert res["matched"], res["text"]

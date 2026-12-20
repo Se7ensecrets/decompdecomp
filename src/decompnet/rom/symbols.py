@@ -17,6 +17,9 @@ from dataclasses import dataclass
 # D_B0069D8 is 0x0B0069D8): such a name didn't resolve, and 255 functions of an N64 game that load one couldn't match
 # (a number in their C is lui+ori, the game's symbol lui+addiu)
 AUTO_NAME = re.compile(r"^(?:func|D|B|jtbl|L|RO|STR|FLT|DBL|bss|data|sub|gUnknown|unk|off|dword|word|byte|loc)_([0-9A-Fa-f]{1,8})$")
+# a suffixed alias of an automatic name (an agent's local `func_80001234_r` declares the same target under
+# another C identifier, so the compiler emits the call it wanted): its base name spells the address
+ALIAS_NAME = re.compile(r"^(?:func|D|B|jtbl|L|RO|STR|FLT|DBL|bss|data|sub|gUnknown|unk|off|dword|word|byte|loc)_([0-9A-Fa-f]{1,8})_\w+$")
 IDENT = re.compile(r"^[A-Za-z_]\w*$")
 
 
@@ -70,11 +73,17 @@ class SymbolTable:
         return sym
 
     def resolve(self, name: str) -> int | None:
-        """Address for a name: a known symbol, or an automatic name like D_80012340."""
+        """Address for a name: a known symbol, an automatic name like D_80012340, or a suffixed alias of one
+        (an agent's local `func_80001234_r` declares the callee the header doesn't: the linker resolves it by
+        the address its base name spells, so an invented label can't stand between a correct build and its
+        match — the linked bytes are what count)."""
         sym = self.by_name.get(name)
         if sym is not None:
             return sym.address
         m = AUTO_NAME.match(name)
+        if m:
+            return int(m.group(1), 16)
+        m = ALIAS_NAME.match(name)
         return int(m.group(1), 16) if m else None
 
     def name_at(self, address: int) -> tuple[str, int]:
