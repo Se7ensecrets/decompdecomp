@@ -535,6 +535,42 @@ ALWAYS_LOAD = agents.TOOL_META
 
 HEAVY_TOOLS = frozenset({"compile_and_diff", "search_code", "search_flags", "try_compiler",
                          "edit_file", "split_file", "join_functions", "apply_compiler_range"})
+HEAVY_BEAT_SECONDS = 25.0
+# a heavy tool holds its HTTP response open until it answers; a client that hears nothing for minutes
+# (a 42-minute header apply did) drops the connection mid-apply. The beat rides the same response's SSE
+# stream, which is how MCP carries progress for a running request.
+NOTIFICATIONS = "notifications/message"
+
+
+async def _run_beating(ctx: Context, name: str, work: Callable[[], object], beat: float | None = None) -> object:
+    """Run `work` in a thread, telling the client it's still going every `beat` seconds so its connection
+    survives applies that outlive its read timeout. The result (or the error) comes back as if run inline."""
+    import threading
+    import time
+
+    beat = HEAVY_BEAT_SECONDS if beat is None else beat
+    done = threading.Event()
+    box: dict = {}
+
+    def run_work():
+        try:
+            box["result"] = work()
+        except BaseException as e:  # noqa: BLE001 - raised again on the async side
+            box["error"] = e
+        finally:
+            done.set()
+
+    threading.Thread(target=run_work, daemon=True, name=f"heavy-{name}").start()
+    started = time.monotonic()
+    while not await anyio.to_thread.run_sync(done.wait, beat):
+        said = f"{int(time.monotonic() - started)}s"
+        try:
+            await ctx.notify(NOTIFICATIONS, {"level": "debug", "data": f"{name} still running ({said})"})
+        except Exception:
+            pass  # a client that can't hear the beat must not lose the tool's result over it
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
 
 
 def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]]) -> MCPServer:
@@ -569,7 +605,7 @@ def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]])
                     f"waited {heavy_wait_seconds:.0f}s without starting. Wait a minute and retry; a matching "
                     f"try_compiler legitimately takes minutes (it judges the open checks sharing its compiler).")
             try:
-                return await anyio.to_thread.run_sync(work)
+                return await _run_beating(ctx, name, work)
             finally:
                 heavy_limiter.release()
         except NetworkError as e:
