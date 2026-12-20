@@ -315,10 +315,32 @@ def _add_note(net: RomNetwork, agent: Agent, slug: str, text: str, function: str
     return net.add_note(agent, slug, text, function)
 
 
-def _record_match_compilers(net: RomNetwork, slug: str) -> str:
+def _record_match_compilers(net: RomNetwork, slug: str, reverify: bool = False, functions: str = "") -> str:
     """Start (or report) the background re-record of the matches' compilers: which compiler built each match that
-    predates the record, so it validates with that one and a compiler change can't freeze the header again."""
-    state = net.start_recording_match_compilers(slug)
+    predates the record, so it validates with that one and a compiler change can't freeze the header again.
+    `functions`: repair just these named matches now (records included: one that no longer reproduces its match
+    is re-derived) and answer with each one's verdict."""
+    if functions.strip():
+        names = functions.split()
+        if len(names) > 20:
+            return (f"Repair at most 20 functions per call ({len(names)} named); for more, call "
+                    "record_match_compilers with reverify for the background pass.")
+        out = net.record_match_compilers(slug, functions=names)
+        said = []
+        for d in out.get("details", []):
+            if d["action"] == "verified":
+                said.append(f"{d['name']}: its record already reproduces the match")
+            elif d["action"] in ("recorded", "re-recorded"):
+                said.append(f"{d['name']}: {'re-recorded' if d['action'] == 're-recorded' else 'recorded'} to "
+                            f"{d['compiler']['toolchain']} {' '.join(d['compiler']['flags'])}")
+            elif d["action"] == "stale":
+                said.append(f"{d['name']}: ⚠ its record doesn't reproduce the match and no candidate does — the "
+                            f"match itself may not hold; don't trust edits over it until someone re-matches it")
+            else:
+                said.append(f"{d['name']}: no candidate reproduces its bytes (no record was written)")
+        return ("Repaired " + ", ".join(said) + f" — {out['left']} of {out['total']} left unresolved."
+                if said else f"Nothing to repair: {', '.join(names)} aren't matched, or have no source to check.")
+    state = net.start_recording_match_compilers(slug, reverify=reverify)
     if state["state"] == "running":
         return (f"Recording which compiler built each matched function that predates the record, in the background"
                 f" ({state['recorded']} of {state['total']} recorded so far"
@@ -372,7 +394,7 @@ HANDLERS: dict[str, Callable[..., str]] = {
     "tidy_done": lambda net, agent, slug, unit, summary: net.readability.tidy_done(agent, slug, unit, summary),
     "suggest": lambda net, agent, slug, text, compiler="", flags="", function="", ranges="", source="":
         net.suggest(agent, slug, text, compiler, flags, function or None, ranges, source),
-    "record_match_compilers": lambda net, agent, slug: _record_match_compilers(net, slug),
+    "record_match_compilers": lambda net, agent, slug, **kw: _record_match_compilers(net, slug, **kw),
     "try_compiler": lambda net, agent, slug, function, compiler, flags="", source="":
         net.try_compiler(agent, slug, function, compiler, flags, source),
     "apply_compiler_range": lambda net, agent, slug, check, span="":
@@ -784,12 +806,21 @@ def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]])
                          source=source)
 
     @mcp.tool(meta=ALWAYS_LOAD)
-    async def record_match_compilers(ctx: Context) -> str:
+    async def record_match_compilers(ctx: Context, reverify: bool = False, functions: str = "") -> str:
         """Record which compiler built each matched function that predates the record (a project whose compiler
         changed under its matches: its header froze, because every old match was re-validated against the new
         compiler). The project's history proposes each match's compiler and a compile verifies it. Runs in the
-        background: call again for progress. Once matches carry their compiler, edit_context accepts edits again."""
-        return await run(ctx, "record_match_compilers")
+        background: call again for progress. Once matches carry their compiler, edit_context accepts edits again.
+
+        With `functions`, repair just those now: a match whose record no longer reproduces it (an edit refused
+        over functions that never used what changed) is re-derived from the project's history, and you get each
+        one's verdict back at once. With `reverify`, every existing record is re-checked in the background.
+
+        Args:
+            reverify: re-check every existing record, re-deriving the ones that no longer reproduce their match
+            functions: function names to repair, space-separated (at most 20; default: every match without a record)
+        """
+        return await run(ctx, "record_match_compilers", reverify=reverify, functions=functions)
 
     @mcp.tool(meta=ALWAYS_LOAD)
     async def try_compiler(ctx: Context, function: str, compiler: str, flags: str = "", source: str = "") -> str:

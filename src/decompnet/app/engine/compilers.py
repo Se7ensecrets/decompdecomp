@@ -226,18 +226,19 @@ class CompilerMixin:
         threading.Thread(target=run, daemon=True, name=f"survey-{slug}").start()
         return state
 
-    def start_recording_match_compilers(self, slug: str) -> dict:
+    def start_recording_match_compilers(self, slug: str, reverify: bool = False) -> dict:
         """The matches' compiler re-record in the background (one per project): started, running with counts, or
-        the last run's result."""
+        the last run's result. `reverify` re-checks existing records too, re-deriving the ones that no longer
+        reproduce their match."""
         state = self.rerecords.get(slug)
         if state and state["state"] == "running":
             return state
-        state = self.rerecords[slug] = {"state": "running", "recorded": 0, "total": 0, "left": 0, "error": None,
-                                        "t": time.time()}
+        state = self.rerecords[slug] = {"state": "running", "recorded": 0, "verified": 0, "total": 0, "left": 0,
+                                        "reverify": reverify, "error": None, "t": time.time()}
 
         def run():
             try:
-                state.update(self.record_match_compilers(slug, state=state))
+                state.update(self.record_match_compilers(slug, state=state, reverify=reverify))
                 state["state"] = "done"
             except Exception as e:  # noqa: BLE001  a background job says why it stopped
                 logging.getLogger("decompdecomp").exception("recording the matches' compilers failed")
@@ -246,23 +247,31 @@ class CompilerMixin:
         threading.Thread(target=run, daemon=True, name=f"match-compilers-{slug}").start()
         return state
 
-    def record_match_compilers(self, slug: str, log=print, state: dict | None = None) -> dict:
+    def record_match_compilers(self, slug: str, log=print, state: dict | None = None, *,
+                               reverify: bool = False, functions: list[str] | None = None) -> dict:
         """Record which compiler built each match that predates the record (a project whose compiler changed under
         its matches: its header froze, every edit rejected because the old matches no longer validated against
         today's compiler). The events' timeline says what was in force when each function matched; a candidate is
         recorded only after the match's C reproduces its bytes with it, and one the timeline can't name tries the
         other compilers the project has used. A match older than the project's first compiler event has no era to
-        read (the import writes none): its candidates are the project's known compilers alone."""
+        read (the import writes none): its candidates are the project's known compilers alone.
+
+        `functions`: repair just these named matches, records included — a record that no longer reproduces its
+        match is re-derived the same way (a wrong record rejects edits a fine edit makes: the validator rebuilds
+        each match with the compiler its record names). `reverify`: every match, records included. Either way a
+        record that reproduces stays as it is."""
         self._rom_only(slug, "recording the matches' compilers")
         proj = self._project(slug)
         cfg = self.cfg(proj)
+        wanted = set(functions or [])
         rows = [r for r in self.store.all("SELECT * FROM functions WHERE project_id=? AND status='matched' AND "
                                           "matched_source IS NOT NULL ORDER BY matched_at", proj["id"])
-                if match_compiler_of(r) is None]
+                if (functions is not None and r["name"] in wanted)
+                or (functions is None and (reverify or match_compiler_of(r) is None))]
         state = state if state is not None else {}
-        state.update(state="running", total=len(rows), recorded=0, left=len(rows))
+        state.update(state="running", total=len(rows), recorded=0, verified=0, left=len(rows))
         if not rows:
-            return {"recorded": 0, "total": 0, "left": 0}
+            return {"recorded": 0, "verified": 0, "total": 0, "left": 0}
         names = [(consoles.compiler_name(c.id), c.id) for c in consoles.get(cfg["platform"]).compilers]
         defaults, ranges = _compiler_timeline(
             self.store.all("SELECT created_at, detail FROM events WHERE kind='compiler' AND project_id=? ORDER BY id",
@@ -278,8 +287,18 @@ class CompilerMixin:
         check_cancel = getattr(log, "check_cancel", lambda: None)
 
         def check(r):
-            """The compiler that reproduces the match: its era's, else the project's others (a compile each)."""
+            """The compiler that reproduces the match: a record that still does stays; its era's, else the
+            project's others (a compile each), for a match without a working record."""
             check_cancel()
+            record = match_compiler_of(r)
+            if record is not None:
+                try:
+                    ok, _, _ = self._judge_with(proj, r, record["toolchain"], list(record.get("flags") or []),
+                                                r["matched_source"])
+                except (toolchains.ToolchainError, OSError):
+                    ok = False  # the record's compiler is gone or can't run: re-derive below
+                if ok:
+                    return r["id"], None, "verified"
             era = _era_compiler(r, defaults, ranges)
             if era is None and defaults:
                 # older than every event (the import writes none): the first default the project recorded is the
@@ -294,20 +313,26 @@ class CompilerMixin:
                 except (toolchains.ToolchainError, OSError):
                     continue  # a compiler since uninstalled: the next candidate answers
                 if ok:
-                    return r["id"], {"toolchain": tc, "flags": list(flags)}
-            return r["id"], None
+                    return r["id"], {"toolchain": tc, "flags": list(flags)}, "re-recorded" if record is not None else "recorded"
+            return r["id"], None, "stale" if record is not None else "unrecorded"
 
-        recorded, tried = [], 0
+        recorded, tried, verified = [], 0, 0
+        by_id = {r["id"]: r["name"] for r in rows}
+        details: list[dict] = []
         for offset in range(0, len(rows), 32):
             batch = rows[offset:offset + 32]
             pending = [self._pool.submit(check, r) for r in batch]
             writes = []
             try:
                 for future in as_completed(pending):
-                    fid, entry = future.result()
+                    fid, entry, action = future.result()
                     tried += 1
+                    details.append({"name": by_id[fid], "action": action,
+                                    "compiler": dict(entry) if entry is not None else None})
                     if entry is not None:
                         writes.append((fid, entry))
+                    elif action == "verified":
+                        verified += 1
             finally:
                 for future in pending:
                     future.cancel()
@@ -323,18 +348,25 @@ class CompilerMixin:
                     meta["match_compiler"] = entry
                     db.execute("UPDATE functions SET meta=? WHERE id=?", (json.dumps(meta), fid))
             recorded += writes
-            state.update(recorded=len(recorded), left=len(rows) - len(recorded), tried=tried)
-            progress({"phase": "recording", "recorded": len(recorded), "tried": tried, "total": len(rows)})
+            state.update(recorded=len(recorded), verified=verified, left=len(rows) - len(recorded) - verified,
+                         tried=tried)
+            progress({"phase": "recording", "recorded": len(recorded), "verified": verified, "tried": tried,
+                      "total": len(rows)})
             if tried % 256 < len(batch):
                 log(f"{len(recorded)} of {len(rows)} recorded so far")
         with self.store.tx() as db:
             self._event(db, proj["id"], None, "compiler",
                         f"recorded the compiler {len(recorded)} of {len(rows)} match(es) were built with")
         said = (f"Recorded the compiler {len(recorded)} of {len(rows)} matched function(s) were built with"
-                + (f"; {len(rows) - len(recorded)} left unrecorded (no candidate reproduced their bytes)"
-                   if len(recorded) < len(rows) else "") + ".")
+                + (f"; {len(rows) - len(recorded) - verified} left unrecorded (no candidate reproduced their bytes)"
+                   if len(recorded) + verified < len(rows) else "")
+                + (f"; {verified} record(s) verified as they were" if verified else "") + ".")
         log(said)
-        return {"recorded": len(recorded), "total": len(rows), "left": len(rows) - len(recorded)}
+        out = {"recorded": len(recorded), "verified": verified, "total": len(rows),
+               "left": len(rows) - len(recorded) - verified}
+        if functions is not None:
+            out["details"] = details
+        return out
 
     def _compiler_comparison_profiles(self, proj, *, flags_only=False, used_profiles_only=False):
         cfg = self.cfg(proj)

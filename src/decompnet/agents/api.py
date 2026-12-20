@@ -553,8 +553,14 @@ def api_tool_schemas(fork: bool = False, names: list[str] | None = None) -> list
                            source=st("C (default: the best attempt)"), flags=st("flags to try, space-separated"))),
         "record_match_compilers": ("Record which compiler built each matched function that predates the record (a "
                                    "project whose compiler changed under its matches): the history proposes, a compile "
-                                   "verifies; runs in the background, call again for progress.",
-                                   s()),
+                                   "verifies; runs in the background, call again for progress. With functions, repair "
+                                   "just those now — a record that no longer reproduces its match is re-derived, and "
+                                   "you get each verdict back (the cure for an edit refused over functions the edit "
+                                   "can't have broken).",
+                                   s(reverify=bo("re-check every existing record, re-deriving the ones that no longer "
+                                                 "reproduce their match"),
+                                     functions=st("function names to repair, space-separated (at most 20; default: "
+                                                  "every match without a record)"))),
         "claim_readable": ("Take the next matched function that isn't readable yet.", s()),
         "make_readable": ("A readable rewrite of a matched function (names, types, a comment); kept only if it still "
                           "matches byte for byte.", s(function=st("function", True), source=st("readable C", True))),

@@ -98,10 +98,40 @@ def test_the_re_record_restores_a_matchs_compiler(matched):
         db.execute("UPDATE functions SET meta=NULL")
     net.set_compiler(slug, "ee-gcc-2.96", MOVED_FLAGS)
     out = net.record_match_compilers(slug)
-    assert out == {"recorded": 2, "total": 2, "left": 0}, out
+    assert out["recorded"] == 2 and out["total"] == 2 and out["left"] == 0 and out["verified"] == 0, out
     for name in MATCHED:
         assert record_of(net, slug, name) == {"toolchain": "ee-gcc-2.96", "flags": ["-O2", "-G8"]}, name
     assert net.edit_context(agent, slug, "", "s32 demoq_extra(s32 v);\n", "a helper prototype").startswith("✅")
+
+
+def test_a_repair_re_derives_a_stale_record(matched):
+    """A record that no longer reproduces its match (the crew matched under one compiler, the record names
+    another) rejects edits the edit can't have broken. The repair re-derives the record from the project's
+    history and the header takes the edit again; a record that still reproduces stays as it is."""
+    net, slug, agent = matched
+    assert _moves_the_match(net, slug, "add_score"), "the demo's add_score should need -G8; the test's premise is gone"
+    with net.store.tx() as db:
+        row = db.execute("SELECT meta FROM functions WHERE name='add_score'").fetchone()
+        meta = json.loads(row["meta"])
+        meta["match_compiler"] = {"toolchain": "ee-gcc-2.96", "flags": MOVED_FLAGS}  # a record that doesn't hold
+        db.execute("UPDATE functions SET meta=? WHERE name='add_score'", (json.dumps(meta),))
+    out = net.edit_context(agent, slug, "", "s32 demoq_extra(s32 v);\n", "a helper prototype")
+    assert out.startswith("❌ REJECTED"), out
+    assert "add_score" in out
+    fixed = net.record_match_compilers(slug, functions=["add_score"])
+    assert fixed["recorded"] == 1 and fixed["verified"] == 0 and fixed["left"] == 0, fixed
+    assert fixed["details"] == [{"name": "add_score", "action": "re-recorded",
+                                 "compiler": {"toolchain": "ee-gcc-2.96", "flags": ["-O2", "-G8"]}}], fixed
+    assert record_of(net, slug, "add_score") == {"toolchain": "ee-gcc-2.96", "flags": ["-O2", "-G8"]}
+    assert record_of(net, slug, "clamp_s32") == {"toolchain": "ee-gcc-2.96", "flags": ["-O2", "-G8"]}  # untouched
+    assert net.edit_context(agent, slug, "", "s32 demoq_extra(s32 v);\n", "a helper prototype").startswith("✅")
+
+
+def test_a_repair_verifies_a_record_that_holds(matched):
+    net, slug, agent = matched
+    out = net.record_match_compilers(slug, functions=list(MATCHED))
+    assert out["recorded"] == 0 and out["verified"] == 2 and out["total"] == 2 and out["left"] == 0, out
+    assert [d["action"] for d in out["details"]] == ["verified", "verified"], out
 
 
 def test_a_restore_rejudges_a_saved_match_with_its_record(matched, tmp_path):
