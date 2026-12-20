@@ -495,11 +495,15 @@ class Network:
         """The agent a token belongs to (helpers get theirs from the app when it starts them)."""
         if not token:
             raise NetworkError("missing token: connect an agent in Agents & models to work on a project")
-        row = self.store.one("SELECT id,name,owner,trusted FROM agents WHERE token_hash=?", hash_token(token))
+        row = self.store.one("SELECT id,name,owner,trusted,last_seen FROM agents WHERE token_hash=?", hash_token(token))
         if row is None:
             raise NetworkError("invalid API token")
-        with self.store.tx() as db:
-            db.execute("UPDATE agents SET last_seen=? WHERE id=?", (time.time(), row["id"]))
+        # every tool call used to write last_seen, and a write waits for the store's one writer lock: when a
+        # sync's apply holds it, every call queued behind the whole apply. A touch a minute stale is the same
+        # fact for the page that shows it, and 60× fewer writes compete for the lock.
+        if time.time() - (row["last_seen"] or 0) > 60:
+            with self.store.tx() as db:
+                db.execute("UPDATE agents SET last_seen=? WHERE id=?", (time.time(), row["id"]))
         return Agent(row["id"], row["name"], row["owner"], bool(row["trusted"]))
 
     # ---------------------------------------------------------------- helpers

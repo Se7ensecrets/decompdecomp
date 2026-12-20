@@ -1047,8 +1047,8 @@ class Progress:
             for entry in applied_manifest.get("layout", []):
                 layout_by_vram.setdefault(entry["vram"], []).append(entry)
             try:
-                # The layout, the database resets and every applied change are one transaction. An error rolls all
-                # of them back; the folder is written inside it, so a failed apply publishes nothing.
+                # The layout, the database resets and every applied change are one transaction: an error rolls all
+                # of them back. The folder publish follows below, outside the transaction: see the comment there.
                 with net.store.tx() as db:
                     rows = db.execute("SELECT id,name,vram,n_insns,status,matched_source,matched_agent_id,"
                                       "best_source,best_score,best_agent_id FROM functions WHERE project_id=?",
@@ -1098,10 +1098,16 @@ class Progress:
                                        (pid, row["unit"]))
                     by_name, _ = saves._apply_context(net, slug, folder, applied_manifest, report,
                                                      files=applied_files)
-                    if not saves._publish(folder, pending, removed, expected=expected_disk,
-                                          chosen=bool(cfg.get("progress_folder"))):
-                        raise _FolderChanged
             except _FolderChanged:
+                return False
+            # the folder publish runs OUTSIDE the store's write lock: it is minutes of file I/O over the whole
+            # progress tree, and the lock is global — with the publish inside the transaction, every writer
+            # (each tool call's token check, every route that writes) queued behind it for the whole publish,
+            # and the app answered nothing for half an hour while sessions kept being created. The database
+            # leads: if the folder changed under us the publish writes nothing and the next sync reads the
+            # folder again and re-renders from the committed database.
+            if not saves._publish(folder, pending, removed, expected=expected_disk,
+                                  chosen=bool(cfg.get("progress_folder"))):
                 return False
             self.revisions[slug] = self.revisions.get(slug, 0) + 1
             self.published[slug] = set(pending) | set(removed)
