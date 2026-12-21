@@ -38,6 +38,11 @@ CHECK_SECONDS = 0.25  # a non-forced check of an unchanged folder is this rare p
 # claimed a function anew. A user's action or a compile (forced) always tries again: a compiler installed meanwhile.
 RETRY_FAILED_SECONDS = 60
 PARTIAL_FUNCTIONS = 256  # more changed functions than this: one full query beats this many per-name lookups
+# How long any sync waits for the project's sync lock before answering without one. The autosave's sync walks
+# everything inside that lock, and at a big project's scale it runs for minutes: every tool call, route and the
+# event loop itself sync first, and an unbounded wait parked the whole server behind one save (a crew's probes
+# all reset mid-save). A skip is the shape a failed sync already takes: the next call tries again.
+PROGRESS_LOCK_WAIT_SECONDS = 10.0
 
 
 def _hash(text: str | None) -> str | None:
@@ -707,7 +712,10 @@ class Progress:
             self.used[slug] = time.monotonic()
         if self.applying or getattr(self.net.store._local, "in_tx", False):
             return False
-        with self._project_lock(slug):
+        lock = self._project_lock(slug)
+        if not lock.acquire(timeout=PROGRESS_LOCK_WAIT_SECONDS):
+            return False  # a long save elsewhere holds the lock: answer without a sync (see the constant)
+        try:
             self.local.busy = True
             try:
                 proj = self.net._project(slug)
@@ -784,6 +792,8 @@ class Progress:
                 raise
             finally:
                 self.local.busy = False
+        finally:
+            lock.release()
 
     def _failed(self, slug: str) -> None:
         """Remember what a failed sync read (after its own writes), so the next one waits for a change."""

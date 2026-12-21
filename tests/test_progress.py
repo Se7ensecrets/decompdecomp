@@ -1333,3 +1333,30 @@ def test_a_failed_autosave_pass_doesnt_end_the_thread(project, monkeypatch):
     monkeypatch.setattr(autosave.stop, "wait", lambda seconds: None)
     autosave._loop()
     assert len(passes) == 2
+
+
+def test_a_long_save_elsewhere_does_not_park_the_next_sync(project, monkeypatch):
+    """The autosave's sync walks the whole project inside the sync lock, and at a big project's scale that runs
+    for minutes: a tool call, a route or the event loop itself syncing first parked behind it for the whole
+    save, and the server answered nothing while it held (a crew's probes all reset mid-save). A sync now waits
+    a bounded time for the lock and answers without one when a long save holds it."""
+    net, _, _ = project
+    import decompnet.app.progress as progress_module
+
+    monkeypatch.setattr(progress_module, "PROGRESS_LOCK_WAIT_SECONDS", 0.2)
+    lock = net.progress._project_lock("game")
+    assert lock.acquire()
+    try:
+        results = []
+
+        def from_thread():
+            results.append(net.progress.sync("game", force=True))
+
+        worker = threading.Thread(target=from_thread)
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "sync parked behind the held lock instead of skipping"
+        assert results == [False], results
+    finally:
+        lock.release()
+    net.progress.sync("game", force=True)  # the lock free again: a sync runs as normal
