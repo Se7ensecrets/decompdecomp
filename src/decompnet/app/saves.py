@@ -27,6 +27,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from .. import compiler, consoles, toolchains
+from ..store import StoreBusy, TOUCH_LOCK_WAIT
 from ..hostenv import NO_WINDOW, stop_process_tree
 from ..network import CLAIM_ORDERS, NetworkError
 from ..project import match_compiler_of
@@ -245,18 +246,22 @@ def _next_revision(net, proj, folder: Path) -> int:
 
 
 def _remember_revision(net, slug: str, manifest: dict) -> None:
-    """Record the revision of a manifest this project just wrote, for the next first sync without a baseline."""
+    """Record the revision of a manifest this project just wrote, for the next first sync without a baseline.
+    A writer-busy skip is safe: the folder's manifest is the truth on disk, and the next publish re-records."""
     written = _manifest_revision(manifest)
     if written <= 0:
         return
-    with net.store.tx() as db:
-        row = db.execute("SELECT id,config FROM projects WHERE slug=?", (slug,)).fetchone()
-        if row is None:
-            return
-        config = json.loads(row["config"])
-        if written > _stored_revision(config):
-            config["progress_revision"] = written
-            db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(config), row["id"]))
+    try:
+        with net.store.tx(timeout=TOUCH_LOCK_WAIT) as db:
+            row = db.execute("SELECT id,config FROM projects WHERE slug=?", (slug,)).fetchone()
+            if row is None:
+                return
+            config = json.loads(row["config"])
+            if written > _stored_revision(config):
+                config["progress_revision"] = written
+                db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(config), row["id"]))
+    except StoreBusy:
+        pass
 
 
 def _check_progress_folder(folder: Path, *, chosen: bool = False) -> None:

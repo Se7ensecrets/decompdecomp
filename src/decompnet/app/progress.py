@@ -29,6 +29,7 @@ from pathlib import Path
 
 from .. import toolchains
 from ..network import NetworkError
+from ..store import StoreBusy, TOUCH_LOCK_WAIT
 from . import saves
 
 log = logging.getLogger("decompdecomp")
@@ -592,32 +593,40 @@ class Progress:
 
     def _remember(self, project_id: int, disk: dict[str, str], projected: dict[str, str],
                   config_key: str, dirty_token: str | None, dirty_tokens: list[str]) -> None:
-        """Record a full sync as per-file hashes, writing only the hashes that changed."""
+        """Record a full sync as per-file hashes, writing only the hashes that changed. A writer-busy skip is safe:
+        the caches below already lead, and the next sync re-renders what the database never recorded."""
         baseline = _Baseline(_Snapshot.of(disk), _Snapshot.of(projected), dirty_token, config_key)
         old = self.baselines.get(project_id)
         if old is None:
             old = self._baseline(project_id)
-        with self.net.store.tx() as db:
-            self._write_side(db, project_id, "disk", old.disk if old else None, baseline.disk)
-            self._write_side(db, project_id, "projected", old.projected if old else None, baseline.projected)
-            self._write_state(db, project_id, baseline)
-            self._ack_dirty(db, project_id, dirty_token, dirty_tokens)
+        try:
+            with self.net.store.tx(timeout=TOUCH_LOCK_WAIT) as db:
+                self._write_side(db, project_id, "disk", old.disk if old else None, baseline.disk)
+                self._write_side(db, project_id, "projected", old.projected if old else None, baseline.projected)
+                self._write_state(db, project_id, baseline)
+                self._ack_dirty(db, project_id, dirty_token, dirty_tokens)
+        except StoreBusy:
+            pass
         self.baselines[project_id] = baseline
         self.states[project_id] = _State(dirty_token, config_key)
 
     def _remember_changes(self, project_id: int, changes: dict[str, str | None], manifest: str,
                           config_key: str, dirty_token: str | None, dirty_tokens: list[str]) -> None:
-        """Record what an incremental publish wrote, touching only those files' baseline rows."""
+        """Record what an incremental publish wrote, touching only those files' baseline rows. A writer-busy skip
+        is safe: the next sync sees the state still open and re-renders the publish (the autosave, a second later)."""
         old = self._baseline(project_id)
         if old is None:
             return
         baseline = _Baseline(old.disk.changed(changes, manifest), old.projected.changed(changes, manifest),
                              dirty_token, config_key)
-        with self.net.store.tx() as db:
-            self._write_side_changes(db, project_id, "disk", changes, old.disk)
-            self._write_side_changes(db, project_id, "projected", changes, old.projected)
-            self._write_state(db, project_id, baseline)
-            self._ack_dirty(db, project_id, dirty_token, dirty_tokens)
+        try:
+            with self.net.store.tx(timeout=TOUCH_LOCK_WAIT) as db:
+                self._write_side_changes(db, project_id, "disk", changes, old.disk)
+                self._write_side_changes(db, project_id, "projected", changes, old.projected)
+                self._write_state(db, project_id, baseline)
+                self._ack_dirty(db, project_id, dirty_token, dirty_tokens)
+        except StoreBusy:
+            pass
         self.baselines[project_id] = baseline
         self.states[project_id] = _State(dirty_token, config_key)
 

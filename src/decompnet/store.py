@@ -282,6 +282,14 @@ IN_MEMORY = ":memory:"  # a database only its own connection sees: reads go thro
 
 ANALYSIS_LIMIT = 400  # rows PRAGMA optimize reads per index: enough for the planner, quick on a big database
 
+# how long a touch-class write waits for the writer lock before giving up (see Store.tx's timeout)
+TOUCH_LOCK_WAIT = 0.25
+
+
+class StoreBusy(RuntimeError):
+    """`Store.tx`'s writer lock was still busy after its timeout: the caller's small write didn't happen and
+    (for the touch-class callers this exists for) the next round writes it."""
+
 
 class Store:
     def __init__(self, path: str | Path):
@@ -393,10 +401,17 @@ class Store:
             self.conn.execute("PRAGMA optimize")
 
     @contextmanager
-    def tx(self):
+    def tx(self, timeout: float | None = None):
         """Serialized transaction. Never compile while holding this. One inside another joins it: they commit (or
-        roll back) together, which is how many small writes cost one commit's wait for the disk."""
-        with self.lock:
+        roll back) together, which is how many small writes cost one commit's wait for the disk. A `timeout`
+        bounds the wait for the writer lock and raises StoreBusy instead of parking the caller: a touch-class
+        write (a last-seen stamp, a usage counter, a revision number) is worth skipping rather than queueing
+        every tool call's authentication behind a long transaction a rename or a judge is running."""
+        if timeout is None:
+            self.lock.acquire()
+        elif not self.lock.acquire(timeout=timeout):
+            raise StoreBusy("the store's writer lock stayed busy")
+        try:
             if getattr(self._local, "in_tx", False):
                 yield self.conn
                 return
@@ -410,6 +425,8 @@ class Store:
             finally:
                 self._local.in_tx = False
             self.conn.execute("COMMIT")
+        finally:
+            self.lock.release()
 
     def _reader(self) -> sqlite3.Connection | None:
         """This thread's own connection for reading, or None: inside tx() (a read there must see what the transaction

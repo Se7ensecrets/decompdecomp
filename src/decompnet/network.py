@@ -23,7 +23,7 @@ from . import agents, scoring, toolchains
 from .compiler import compile_source
 from .elfobj import FunctionObj, Reloc, extract_function
 from .project import compiler_config, compiler_for, match_compiler_of
-from .store import Store
+from .store import Store, StoreBusy, TOUCH_LOCK_WAIT
 
 SECONDS_PER_MINUTE = 60
 CLAIM_TTL = 30 * 60
@@ -500,10 +500,14 @@ class Network:
             raise NetworkError("invalid API token")
         # every tool call used to write last_seen, and a write waits for the store's one writer lock: when a
         # sync's apply holds it, every call queued behind the whole apply. A touch a minute stale is the same
-        # fact for the page that shows it, and 60× fewer writes compete for the lock.
+        # fact for the page that shows it, and 60× fewer writes compete for the lock. One that lands while a
+        # rename's transaction holds the lock doesn't wait for it either: skip, and the next call touches.
         if time.time() - (row["last_seen"] or 0) > 60:
-            with self.store.tx() as db:
-                db.execute("UPDATE agents SET last_seen=? WHERE id=?", (time.time(), row["id"]))
+            try:
+                with self.store.tx(timeout=TOUCH_LOCK_WAIT) as db:
+                    db.execute("UPDATE agents SET last_seen=? WHERE id=?", (time.time(), row["id"]))
+            except StoreBusy:
+                pass
         return Agent(row["id"], row["name"], row["owner"], bool(row["trusted"]))
 
     # ---------------------------------------------------------------- helpers

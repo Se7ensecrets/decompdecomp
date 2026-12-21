@@ -5,6 +5,7 @@ import threading
 import time
 
 from ..network import NetworkError
+from ..store import StoreBusy, TOUCH_LOCK_WAIT
 
 REQUIRED = {'project_info', 'claim_function', 'get_function', 'compile_and_diff', 'release_function'}
 KEY = 'agent-disabled-tools'
@@ -113,16 +114,22 @@ def record(net, agent, slug, name):
 
 
 def flush(net):
-    """Write the counted calls to agent_tool_usage."""
+    """Write the counted calls to agent_tool_usage. When the store's writer lock is busy (a rename rewriting every
+    source, a judge applying), the counts stay buffered: the next flush writes them, and a usage page seconds
+    stale is the same fact — the queueing behind the whole transaction used to stall every tool call's record."""
     with _counting:
-        pending, net._tool_calls = net.__dict__.get('_tool_calls', {}), {}
-        net._tool_calls_flushed = time.time()
-    if not pending:
-        return
-    with net.store.tx() as db:
-        db.executemany('INSERT INTO agent_tool_usage VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET '
-                       'calls=calls+excluded.calls,last_used=MAX(COALESCE(last_used,0),excluded.last_used)',
-                       [(name, calls, last) for name, (calls, last) in pending.items()])
+        if not net.__dict__.get('_tool_calls'):
+            return
+    try:
+        with net.store.tx(timeout=TOUCH_LOCK_WAIT) as db:
+            with _counting:
+                pending, net._tool_calls = net.__dict__.get('_tool_calls', {}), {}
+                net._tool_calls_flushed = time.time()
+            db.executemany('INSERT INTO agent_tool_usage VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET '
+                           'calls=calls+excluded.calls,last_used=MAX(COALESCE(last_used,0),excluded.last_used)',
+                           [(name, calls, last) for name, (calls, last) in pending.items()])
+    except StoreBusy:
+        pass  # the counts stay buffered for the next flush
 
 
 def usage(net):
