@@ -389,10 +389,32 @@ def test_apply_compiler_range_refiles_a_confirmed_check(tmp_path):
     said = net.apply_compiler_range(agent, slug, 9001)
     assert "applied" in said and "range check #9001" in said
     assert any(r["start"] == start for r in net.overview(slug)["compiler_ranges"])
+    assert "compile_and_diff" not in said, said  # the proof function is already matched: no reminder
     with pytest.raises(NetworkError, match="no range check"):
         net.apply_compiler_range(agent, slug, 9002)
     with pytest.raises(NetworkError, match="not inside"):
         net.apply_compiler_range(agent, slug, 9001, f"0x{start - 16:X}-0x{end:X}")
+
+
+def test_an_apply_names_its_unmatched_proof_function(tmp_path):
+    """A suggest's byte-proof doesn't record a match: when the range it proved applies, the reply names the
+    proof function as still open, so the crew banks it with compile_and_diff instead of reading the ledger
+    into app state (a PS2 crew's suggest-shipped functions read as matched until a header bump made someone
+    look at the app)."""
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    slug = net.import_rom(EXE, confirmed=True, log=lambda *_: None)
+    agent = _name_the_game(net, slug, ELF)
+    row = net.store.one("SELECT vram, size FROM functions WHERE name='abs_s32'")
+    start, end = row["vram"], row["vram"] + row["size"]
+    net._update_cfg(slug, lambda cfg: cfg.setdefault("range_checks", []).append(
+        {"id": 9002, "status": "confirmed", "range": [start, end], "spans": [[start, end]],
+         "toolchain": "ee-gcc-2.96", "flags": ["-O2", "-G8"], "origin": start, "evidence": {}}))
+    said = net.apply_compiler_range(agent, slug, 9002)
+    assert "abs_s32" in said and "compile_and_diff" in said, said
+    src = csource.get((GAME / "game.c").read_text(), "abs_s32")
+    assert net.attempt(agent, "abs_s32", src, slug)["matched"]
+    said = net.apply_compiler_range(agent, slug, 9002)
+    assert "compile_and_diff" not in said, said  # banked: no reminder any more
 
 
 @pytest.mark.parametrize("toolchain", ["ee-gcc-2.96", "ee-gcc-3.2", "mwcps2-2.3.3", "mwcps2-3.0.1"])

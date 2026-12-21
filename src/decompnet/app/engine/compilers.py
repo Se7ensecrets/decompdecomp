@@ -734,7 +734,8 @@ class CompilerMixin:
                 return f"Suggested, not applied by itself: {e}.{note}"
             where = f"{', '.join(f'0x{a:X}-0x{b:X}' for a, b in spans)} build" if spans else "the project builds"
             return (f"Applied (the user lets agreed compiler changes apply themselves): {where} with "
-                    f"{consoles.compiler_name(tc)} {' '.join(flag_list)} from now on.{note}")
+                    f"{consoles.compiler_name(tc)} {' '.join(flag_list)} from now on.{note}"
+                    + self._unbanked_note(proj, name=function))
         return f"Suggested: the user sees it on the project page and can apply it.{note}"
 
     def auto_adjusts(self, proj) -> bool:
@@ -1122,7 +1123,25 @@ class CompilerMixin:
             start, end = a, b
         self.set_compiler_ranges(slug, [[start, end]], c["toolchain"], list(c.get("flags") or []))
         return (f"applied 0x{start:X}-0x{end:X} {consoles.compiler_name(c['toolchain'])} "
-                f"{' '.join(c.get('flags') or [])} (range check #{check})")
+                f"{' '.join(c.get('flags') or [])} (range check #{check})"
+                + self._unbanked_note(proj, vram=c.get("origin")))
+
+    def _unbanked_note(self, proj, vram: int | None = None, name: str | None = None) -> str:
+        """The apply reply's reminder when the C that proved a compiler or range isn't itself matched: a suggest's
+        check byte-verifies the proof without recording a match (try_compiler's rule), so the proof function stays
+        open until someone compile_and_diffs it — a ledger that counted the suggest as shipped then reads matched
+        functions into open ones, and the divergence surfaces days later as a phantom bulk-unmatch."""
+        if name is not None:
+            row = self.store.one("SELECT name, status FROM functions WHERE project_id=? AND name=?", proj["id"], name)
+        elif vram is not None:
+            row = next((r for r in self.store.all("SELECT name, status FROM functions WHERE project_id=? AND vram=?",
+                                                  proj["id"], vram) if r["status"] != "matched"), None)
+        else:
+            row = None
+        if row is None or row["status"] == "matched":
+            return ""
+        return (f" N.B. {row['name']} — the C that proved this — is still open: compile_and_diff it "
+                f"(a suggest's byte-proof doesn't record a match) to bank it.")
 
     def _reopen(self, proj, names: list[str], why: str) -> list[str]:
         """Matched functions open again: their matching C becomes their best attempt, scored with the compiler they're
