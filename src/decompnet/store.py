@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS notes(
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY, project_id INTEGER, agent_id INTEGER, kind TEXT, detail TEXT, created_at REAL);
 CREATE INDEX IF NOT EXISTS idx_functions_status ON functions(project_id, status, n_insns);
+-- every tool call that names a function looks it up by name (_function, resolve_function, releases, notes);
+-- without this each lookup full-scanned every function row with its assembly and source blobs (a 230 MB
+-- project paid minutes per lookup, and a claim's reply outlived the agent's connection)
+CREATE INDEX IF NOT EXISTS idx_functions_name ON functions(project_id, name);
 CREATE INDEX IF NOT EXISTS idx_attempts_fn ON attempts(function_id);
 CREATE INDEX IF NOT EXISTS idx_events_time ON events(created_at);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);

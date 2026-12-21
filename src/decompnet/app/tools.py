@@ -3,6 +3,7 @@ built-in API agent. Every tool works on the project the agent was started on."""
 
 from __future__ import annotations
 
+import logging
 import re
 from importlib import resources
 from typing import Callable
@@ -634,6 +635,8 @@ def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]])
             count: up to 6: small functions come as a batch (neighbours in one file) to write together and
                 judge in one compile_and_diff; a big one comes alone
         """
+        logging.getLogger("decompdecomp").info("claim_function args: function=%r strategy=%r count=%r",
+                                               function, strategy, count)
         return await run(ctx, "claim_function", function=function, strategy=strategy, count=count)
 
     @mcp.tool(meta=ALWAYS_LOAD)
