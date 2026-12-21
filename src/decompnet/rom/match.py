@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import Callable
 
+import rabbitizer
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
@@ -112,6 +113,35 @@ def missing_gp_relocs(code: bytes, big_endian: bool, gp: int, have: set[int]) ->
     return out
 
 
+def missing_hi_lo_pairs(code: bytes, big_endian: bool, have: set[int]) -> list[tuple[int, int, int]]:
+    """(offset, R_MIPS_HI16/R_MIPS_LO16, address) for every %hi/%lo pair the splitter left unnamed: with no symbol
+    at the address spimdisasm prints the halves as raw numbers (`lui $1, 0x59` … `lw $2, -0x4ea0($1)`), so no
+    relocation is recorded there — while the candidate's own reference renders symbolically, and the diff scored an
+    operand difference for bytes that matched (same failure as missing_gp_relocs). The pair itself names the address:
+    a lui whose register is next used as a base with its signed offset, before anything else writes that register,
+    means (hi << 16) + sext(lo) — the address %hi/%lo were assembled for. The consumer must dereference: a lui plus
+    an `addiu`/`ori` can as well be a constant build, which would name a number that is only a number. Gp-relative
+    pairs stay with missing_gp_relocs."""
+    order = "big" if big_endian else "little"
+    pending: dict[int, tuple[int, int]] = {}
+    out = []
+    for at in range(0, len(code) - 3, 4):
+        word = int.from_bytes(code[at:at + 4], order)
+        insn = rabbitizer.Instruction(word)
+        if (word >> 21) & 0x1F in pending and insn.doesDereference() and insn.canBeLo() and at not in have:
+            lui_at, hi = pending.pop((word >> 21) & 0x1F)
+            address = ((hi << 16) + mips.signed_immediate(word & 0xFFFF)) & 0xFFFFFFFF
+            out += [(lui_at, R_MIPS_HI16, address), (at, R_MIPS_LO16, address)]
+        dest = insn.getDestinationGpr()
+        if dest is not None:
+            pending.pop(dest.value, None)
+            if word >> 26 == _LUI and dest.value not in (0, 28):
+                pending[dest.value] = (at, word & 0xFFFF)
+        elif word >> 26 == 3:  # jal's link register is not a destination GPR to rabbitizer
+            pending.pop(31, None)
+    return out
+
+
 def target_from_split(fn: RomFunction, resolve: Callable[[str], int | None], big_endian: bool = True,
                       gp: int = 0) -> RomTarget:
     """The function's bytes from the ROM plus the address behind every annotated reference."""
@@ -136,8 +166,10 @@ def target_from_split(fn: RomFunction, resolve: Callable[[str], int | None], big
                 if addr is None:
                     addr = ((ln.vram + 4) & 0xF0000000) | ((ln.word & 0x03FFFFFF) << 2)
             relocs.append((off, R_MIPS_26, addr))
+    have = {r[0] for r in relocs}
+    relocs += missing_hi_lo_pairs(code, big_endian, have)
     if gp:
-        relocs += missing_gp_relocs(code, big_endian, gp, {r[0] for r in relocs})
+        relocs += missing_gp_relocs(code, big_endian, gp, have)
     return RomTarget(fn.name, fn.vram, code, relocs, big_endian, gp)
 
 

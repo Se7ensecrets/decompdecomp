@@ -248,9 +248,11 @@ class Console:
 
         gp = cfg.get("gp", 0)
         relocs = match.RomTarget.relocs_from_json(json.loads(fn["relocs"]))
+        have = {r[0] for r in relocs}
+        if fn["target"]:
+            relocs = relocs + match.missing_hi_lo_pairs(fn["target"], cfg.get("big_endian", True), have)
         if gp and fn["target"]:
-            relocs = relocs + match.missing_gp_relocs(fn["target"], cfg.get("big_endian", True), gp,
-                                                      {r[0] for r in relocs})
+            relocs = relocs + match.missing_gp_relocs(fn["target"], cfg.get("big_endian", True), gp, have)
         return match.RomTarget(fn["name"], fn["vram"], fn["target"], relocs,
                                cfg.get("big_endian", True), gp)
 
