@@ -348,6 +348,21 @@ class Core(Network):
             self.progress.sync(slug)
         return cfg
 
+    def credited_agent(self, name: str) -> Agent:
+        """The identity a save's credits name (a note's by, a match's agent), found or created, WITHOUT touching
+        tokens: local_agent rotates an existing identity's token every call it takes, and the save path credits
+        the crew's live names — every apply of a save rotated their bearers out from under them (tokens died
+        between calls, on every restart's first save). Credits attribute work; they must not re-key the identity."""
+        row = self.store.one("SELECT id,name,owner,trusted FROM agents WHERE name=?", name)
+        if row is None and (not name or len(name) > 40 or not all(c.isalnum() or c in "-_." for c in name)):
+            suffix = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+            label = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-._") or "restored"
+            name = f"{label[:27]}-{suffix}"
+            row = self.store.one("SELECT id,name,owner,trusted FROM agents WHERE name=?", name)
+        if row is not None:
+            return Agent(row["id"], row["name"], row["owner"], bool(row["trusted"]))
+        return self.local_agent(name)[0]
+
     def local_agent(self, name: str) -> tuple[Agent, str]:
         """An agent identity for one runner on this machine (created on first use)."""
         row = self.store.one("SELECT id FROM agents WHERE name=?", name)

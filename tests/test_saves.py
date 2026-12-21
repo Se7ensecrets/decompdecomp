@@ -47,6 +47,30 @@ def test_restoring_room_members_credits_does_not_reject_their_names(tmp_path, mo
     assert net.store.one("SELECT agent_id FROM notes WHERE text=?", "Try an unsigned comparison.")["agent_id"] == agent.id
 
 
+def test_a_save_credit_does_not_rotate_the_credited_agent_s_token(tmp_path, monkeypatch):
+    """The save path credits note authors and matched_by names through local_agent, which rotates an existing
+    identity's token on every call — every apply of a save rotated the credited agents' bearers out from under
+    them (a crew's tokens died between calls, on every restart's first save). Credits attribute work; they must
+    not re-key the identity."""
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute("INSERT INTO projects(slug,name,root,config) VALUES('game','Game',?,'{}')",
+                         (str(tmp_path),)).lastrowid
+        db.execute("INSERT INTO functions(project_id,name,vram,size,n_insns,status,unit) "
+                   "VALUES(?,'f',4096,4,1,'open','')", (pid,))
+    (tmp_path / "best").mkdir()
+    (tmp_path / "best" / "f.c").write_text("void f(void) {}")
+    monkeypatch.setattr(net, "apply_remote_layout", lambda *args: None)
+    monkeypatch.setattr(net, "attempt", lambda agent, name, source, slug: {"matched": False})
+    token = net.register_agent("alex", "you")
+    manifest = {"notes": [{"by": "alex", "text": "Try an unsigned comparison.", "function": "f"}],
+                "functions": {"f": {"vram": 4096, "best_by": "alex"}}}
+    saves._apply(net, "game", tmp_path, manifest, lambda *_: None)
+    agent = net.authenticate(token)  # the bearer minted before the apply still works
+    assert agent.name == "alex"
+    assert net.store.one("SELECT agent_id FROM notes WHERE text=?", "Try an unsigned comparison.")["agent_id"] == agent.id
+
+
 def test_restoring_leaves_out_ranges_whose_compiler_isnt_known(tmp_path, monkeypatch):
     """#118: a save written where a project used a compiler decompdecomp doesn't have carried its address ranges
     back unchecked, and every function in one then failed to compile with the registry's "unknown toolchain" error."""
