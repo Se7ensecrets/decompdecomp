@@ -785,7 +785,7 @@ def _apply_context(net, slug: str, folder: Path, manifest: dict, log,
     if manifest.get("title"):
         with net.store.tx() as db:
             db.execute("UPDATE projects SET name=? WHERE id=?", (manifest["title"], pid))
-    restorer, _ = net.local_agent("restored")
+    restorer = net.credited_agent("restored")
     with net.store.tx() as db:
         for unit, file in (manifest.get("headers") or {}).items():
             check_cancel()

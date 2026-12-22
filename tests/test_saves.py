@@ -71,6 +71,27 @@ def test_a_save_credit_does_not_rotate_the_credited_agent_s_token(tmp_path, monk
     assert net.store.one("SELECT agent_id FROM notes WHERE text=?", "Try an unsigned comparison.")["agent_id"] == agent.id
 
 
+def test_a_save_apply_never_rotates_a_local_agent(tmp_path, monkeypatch):
+    """The apply path once minted its identities through local_agent, which re-keys an existing agent's token on
+    every call - the header restorer's identity included - so a save apply rotated whoever held that name. Every
+    identity the apply touches now goes through credited_agent (find-or-create, tokens untouched)."""
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute("INSERT INTO projects(slug,name,root,config) VALUES('game','Game',?,'{}')",
+                         (str(tmp_path),)).lastrowid
+        db.execute("INSERT INTO functions(project_id,name,vram,size,n_insns,status,unit) "
+                   "VALUES(?,'f',4096,4,1,'open','')", (pid,))
+    (tmp_path / "best").mkdir()
+    (tmp_path / "best" / "f.c").write_text("void f(void) {}")
+    monkeypatch.setattr(net, "apply_remote_layout", lambda *args: None)
+    monkeypatch.setattr(net, "attempt", lambda agent, name, source, slug: {"matched": False})
+    restored_token = net.register_agent("restored", "you")  # the apply's own helper identity, already holding a bearer
+    manifest = {"notes": [{"by": "alex", "text": "Try an unsigned comparison.", "function": "f"}],
+                "functions": {"f": {"vram": 4096, "best_by": "alex"}}}
+    saves._apply(net, "game", tmp_path, manifest, lambda *_: None)
+    assert net.authenticate(restored_token).name == "restored"  # the apply never re-keyed it
+
+
 def test_restoring_leaves_out_ranges_whose_compiler_isnt_known(tmp_path, monkeypatch):
     """#118: a save written where a project used a compiler decompdecomp doesn't have carried its address ranges
     back unchecked, and every function in one then failed to compile with the registry's "unknown toolchain" error."""
