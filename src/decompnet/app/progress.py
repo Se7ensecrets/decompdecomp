@@ -1066,8 +1066,8 @@ class Progress:
             for entry in applied_manifest.get("layout", []):
                 layout_by_vram.setdefault(entry["vram"], []).append(entry)
             try:
-                # The layout, the database resets and every applied change are one transaction: an error rolls all
-                # of them back. The folder publish follows below, outside the transaction: see the comment there.
+                # The database resets are one transaction. The apply and the folder publish follow outside it:
+                # see the comments there.
                 with net.store.tx() as db:
                     rows = db.execute("SELECT id,name,vram,n_insns,status,matched_source,matched_agent_id,"
                                       "best_source,best_score,best_agent_id FROM functions WHERE project_id=?",
@@ -1115,8 +1115,21 @@ class Progress:
                         if row["unit"] and row["unit"] not in units:
                             db.execute("DELETE FROM context_versions WHERE project_id=? AND unit=?",
                                        (pid, row["unit"]))
-                    by_name, _ = saves._apply_context(net, slug, folder, applied_manifest, report,
-                                                     files=applied_files)
+                    # The join's planning reads only, but it must see the resets above and its refusal (a gap, a
+                    # matched piece) must roll them back: it plans in this transaction, and the plans execute
+                    # with the apply below.
+                    saved_layout = applied_manifest.get("layout") or []
+                    layout_plans = ([] if saves._layout_matches_db(net, pid, saved_layout)
+                                    else saves._plan_saved_layout(net, proj, saved_layout, report))
+                # `_apply_context` (the layout restore, the config write, the notes and knowledge) runs OUTSIDE
+                # the store's write lock, like the folder publish below: it is minutes of re-splitting and
+                # writing with the lock global, and with the apply inside the transaction every writer (each
+                # tool call's token check, every add_note) queued behind it — the app answered nothing while an
+                # autosave applied. The database leads: the resets above are already committed when the apply
+                # runs, and a failed apply leaves the folder unpublished, so the next sync reads the folder
+                # again and re-applies from the committed database.
+                by_name, _ = saves._apply_context(net, slug, folder, applied_manifest, report,
+                                                  files=applied_files, plans=layout_plans)
             except _FolderChanged:
                 return False
             # the folder publish runs OUTSIDE the store's write lock: it is minutes of file I/O over the whole

@@ -733,8 +733,9 @@ def _saved_source(folder: Path, files: dict[str, str] | None, name: str) -> str 
 
 
 def _apply_context(net, slug: str, folder: Path, manifest: dict, log,
-                   files: dict[str, str] | None = None) -> tuple[dict, dict]:
-    """Put back everything a save changes before its C is judged: layout, names, settings, notes, set-aside."""
+                   files: dict[str, str] | None = None, plans: list | None = None) -> tuple[dict, dict]:
+    """Put back everything a save changes before its C is judged: layout, names, settings, notes, set-aside.
+    `plans`, when given, are layout joins the caller already planned and validated (`_plan_saved_layout`)."""
     check_cancel = getattr(log, "check_cancel", lambda: None)
     proj = net._project(slug)
     pid = proj["id"]
@@ -747,7 +748,7 @@ def _apply_context(net, slug: str, folder: Path, manifest: dict, log,
     if _layout_matches_db(net, pid, layout):
         log("the saved layout already matches this project")
     else:
-        _join_saved_layout(net, proj, layout, log)
+        _join_saved_layout(net, proj, layout, log, plans=plans)
         net.apply_remote_layout(slug, layout, symbols, log)
     with net.store.tx() as db:
         for item in manifest.get("set_aside") or []:
@@ -925,13 +926,9 @@ def _set_aside_row(db, project_id: int, item: dict):
     return rows[0] if len(rows) == 1 else None
 
 
-def _join_saved_layout(net, proj, layout: list[dict], report=None) -> None:
-    """Switching git branches can undo a split. Join its stored assembly before applying the new splits, keeping the
-    tails' attempts on the joined function: they are work agents did, not something a layout change may delete.
-
-    A join is planned for the layout entry's own function (same name and address, and only pieces in its own source
-    unit), so two overlays that share an address are never joined. Every plan is checked before the first write; a gap
-    or a matched function among the pieces refuses the whole layout instead of deleting work."""
+def _plan_saved_layout(net, proj, layout: list[dict], report=None) -> list:
+    """Read-only planning of the joins a saved layout asks for: one plan per join, or a NetworkError refusing the
+    whole layout (a gap, or a matched function among the pieces) before anything is written."""
     report = report or (lambda line: None)
     pid = proj["id"]
     console = net.console(proj)
@@ -962,8 +959,24 @@ def _join_saved_layout(net, proj, layout: list[dict], report=None) -> None:
             raise NetworkError("The saved layout crosses a gap in this analysis. Reimport the game before continuing.") from None
         target = net._make_target(proj, joined, net.symbols(pid))
         plans.append((head, tails, joined, target))
+    return plans
+
+
+def _join_saved_layout(net, proj, layout: list[dict], report=None, plans: list | None = None) -> None:
+    """Switching git branches can undo a split. Join its stored assembly before applying the new splits, keeping the
+    tails' attempts on the joined function: they are work agents did, not something a layout change may delete.
+
+    A join is planned for the layout entry's own function (same name and address, and only pieces in its own source
+    unit), so two overlays that share an address are never joined. Every plan is checked before the first write; a gap
+    or a matched function among the pieces refuses the whole layout instead of deleting work. `plans`, when given, are
+    joins the caller already planned and validated (`_plan_saved_layout`)."""
+    if plans is None:
+        plans = _plan_saved_layout(net, proj, layout, report)
     if not plans:
         return
+    report = report or (lambda line: None)
+    pid = proj["id"]
+    console = net.console(proj)
     with net.store.tx() as db:
         for head, tails, joined, target in plans:
             db.execute("UPDATE functions SET size=?,n_insns=?,target=?,relocs=?,asm=?,seed=NULL,attempts=attempts+? "
