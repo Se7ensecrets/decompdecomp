@@ -15,7 +15,7 @@ from concurrent.futures import as_completed
 
 from ... import arch, compilermap, consoles, toolchains
 from ...network import Agent, NetworkError
-from ...project import compiler_for, match_compiler_of
+from ...project import compiler_for, match_compiler_digest, match_compiler_of
 from .common import parse_ranges
 
 # Flag search (search_flags): the flags of each compiler family worth trying, at most MAX_FLAG_VARIANTS compiles
@@ -288,7 +288,9 @@ class CompilerMixin:
 
         def check(r):
             """The compiler that reproduces the match: a record that still does stays; its era's, else the
-            project's others (a compile each), for a match without a working record."""
+            project's others (a compile each), for a match without a working record. The digest travels with the
+            answer: what the record is attested to speak for (the C and the bytes as they were when this check
+            compiled them)."""
             check_cancel()
             record = match_compiler_of(r)
             if record is not None:
@@ -298,7 +300,7 @@ class CompilerMixin:
                 except (toolchains.ToolchainError, OSError):
                     ok = False  # the record's compiler is gone or can't run: re-derive below
                 if ok:
-                    return r["id"], None, "verified"
+                    return r["id"], None, "verified", match_compiler_digest(r, r["matched_source"])
             era = _era_compiler(r, defaults, ranges)
             if era is None and defaults:
                 # older than every event (the import writes none): the first default the project recorded is the
@@ -313,10 +315,13 @@ class CompilerMixin:
                 except (toolchains.ToolchainError, OSError):
                     continue  # a compiler since uninstalled: the next candidate answers
                 if ok:
-                    return r["id"], {"toolchain": tc, "flags": list(flags)}, "re-recorded" if record is not None else "recorded"
-            return r["id"], None, "stale" if record is not None else "unrecorded"
+                    entry = {"toolchain": tc, "flags": list(flags)}
+                    return r["id"], entry, "re-recorded" if record is not None else "recorded", \
+                        match_compiler_digest(r, r["matched_source"])
+            return r["id"], None, "stale" if record is not None else "unrecorded", None
 
         recorded, tried, verified = [], 0, 0
+        attests: list[tuple[int, str]] = []  # verified records' digests to write (the records themselves stand)
         by_id = {r["id"]: r["name"] for r in rows}
         details: list[dict] = []
         for offset in range(0, len(rows), 32):
@@ -325,19 +330,20 @@ class CompilerMixin:
             writes = []
             try:
                 for future in as_completed(pending):
-                    fid, entry, action = future.result()
+                    fid, entry, action, digest = future.result()
                     tried += 1
                     details.append({"name": by_id[fid], "action": action,
                                     "compiler": dict(entry) if entry is not None else None})
                     if entry is not None:
-                        writes.append((fid, entry))
+                        writes.append((fid, entry, digest))
                     elif action == "verified":
                         verified += 1
+                        attests.append((fid, digest))
             finally:
                 for future in pending:
                     future.cancel()
             with self.store.tx() as db:
-                for fid, entry in writes:
+                for fid, entry, digest in writes:
                     row = db.execute("SELECT meta FROM functions WHERE id=? AND status='matched'", (fid,)).fetchone()
                     if row is None:
                         continue  # reopened while the check ran: it isn't a match any more
@@ -346,6 +352,20 @@ class CompilerMixin:
                     except ValueError:
                         meta = {}
                     meta["match_compiler"] = entry
+                    if digest is not None:
+                        meta["match_compiler_digest"] = digest
+                    db.execute("UPDATE functions SET meta=? WHERE id=?", (json.dumps(meta), fid))
+                for fid, digest in attests:  # a verified record stands as it is; this only says what it speaks for
+                    row = db.execute("SELECT meta FROM functions WHERE id=? AND status='matched'", (fid,)).fetchone()
+                    if row is None:
+                        continue  # reopened while the check ran: it isn't a match any more
+                    try:
+                        meta = json.loads(row["meta"]) if row["meta"] else {}
+                    except ValueError:
+                        meta = {}
+                    if not meta.get("match_compiler") or meta.get("match_compiler_digest") == digest:
+                        continue  # nothing to attest: the record must exist, and only a new digest is worth a write
+                    meta["match_compiler_digest"] = digest
                     db.execute("UPDATE functions SET meta=? WHERE id=?", (json.dumps(meta), fid))
             recorded += writes
             state.update(recorded=len(recorded), verified=verified, left=len(rows) - len(recorded) - verified,

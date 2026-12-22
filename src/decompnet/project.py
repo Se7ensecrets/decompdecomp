@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -33,6 +34,20 @@ def compiler_for(cfg: dict, vram: int | None) -> dict:
         if vram is not None and r["start"] <= vram < r["end"]:
             return compiler_settings(cfg, r["toolchain"], r["flags"])
     return cfg["compiler"]
+
+
+def match_compiler_digest(fn, source: str) -> str:
+    """A digest of the match a compiler record speaks for: the matched C and the function's bytes as they stood when
+    the record was written or last confirmed to reproduce. A record is only wrong after the fact — the match was
+    edited, re-split or re-imported since — and this catches exactly that: a caller that trusts records to skip a
+    compile skips only when the digest still matches, and otherwise measures the C itself."""
+    try:
+        target = fn["target"] or ""
+    except (KeyError, IndexError):
+        target = ""
+    if isinstance(target, str):
+        target = target.encode("utf-8", "replace")
+    return hashlib.sha1(source.encode("utf-8", "replace") + b"\x00" + target).hexdigest()
 
 
 def match_compiler_of(fn) -> dict | None:

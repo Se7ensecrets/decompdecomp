@@ -4,8 +4,10 @@ own, then the whole check against a small stand-in for the engine whose judge is
 import contextlib
 import json
 import struct
+from types import SimpleNamespace
 
 from decompnet.app.rangecheck import RangeChecks, Step, evaluate
+from decompnet.project import match_compiler_digest
 
 GCC = ("ee-gcc-2.95.3", ["-O2", "-G8"])
 CW = ("mwcps2-3.0.1", ["-O3", "-sdatathreshold", "8"])
@@ -73,6 +75,12 @@ class FakeNet:
 
     def execute(self, sql, args=()):  # (tx's db)
         self.sql.append((sql, args))
+        if "SELECT meta FROM functions" in sql:  # the digest attest's read: the match's meta as it is stored
+            fn = next((r for r in self.rows if r["id"] == args[0] and r["status"] == "matched"), None)
+            return SimpleNamespace(fetchone=lambda: fn)
+        if "UPDATE functions SET meta" in sql:  # the digest attest's write
+            next(r for r in self.rows if r["id"] == args[1])["meta"] = args[0]
+        return None
 
     def _event(self, db, pid, agent, kind, detail):
         self.events.append(detail)
@@ -129,7 +137,7 @@ class FakeNet:
 def functions(n):
     code = struct.pack("<20I", *[0] * 20)  # 20 instructions: long enough to test
     return [{"id": i + 1, "name": f"f{i}", "vram": 0x100000 + i * 0x80, "size": 0x50, "n_insns": 20, "status": "open",
-             "matched_source": None, "target": code, "unit": ""} for i in range(n)]
+             "matched_source": None, "target": code, "unit": "", "meta": None} for i in range(n)]
 
 
 def start(net, origin="f4", label=CW):
@@ -441,3 +449,156 @@ def test_widening_still_covers_open_functions_between_confirmed_ones():
     assert check["status"] == "confirmed"
     assert check["range"] == [0x100200, 0x1003D0]  # f6 open and matching with both: the range covers what's between
     assert "stops at" not in check["said"]
+
+
+# ------------------------------------------------------------------------------ lanes: batched, proven, skipped
+
+def _check(cid, suggestion, origin_vram):
+    return {"id": cid, "suggestion": suggestion, "toolchain": CW[0], "flags": CW[1], "origin": origin_vram,
+            "origin_source": None, "spans": [[origin_vram, origin_vram + 0x50]], "status": "checking",
+            "evidence": {}, "tasks": [], "given_up": [], "range": None, "t": 0}
+
+
+def matched_with_record(fn, source, label, digest=None):
+    """A matched row whose record names `label`, its digest (when it has one) speaking for this exact C and bytes."""
+    meta = {"match_compiler": {"toolchain": label[0], "flags": list(label[1])}}
+    if digest is not None:
+        meta["match_compiler_digest"] = digest
+    fn.update(status="matched", matched_source=source, meta=json.dumps(meta))
+    return fn
+
+
+def test_a_record_with_its_digest_answers_the_neighbour_without_a_compile():
+    """A matched neighbour's record names the check's compiler and its digest says the record still speaks for this
+    exact C and these bytes: the compile it would make would only repeat what the match proved when it was made."""
+    rows = functions(9)
+    matched_with_record(rows[5], "f5", CW, match_compiler_digest(rows[5], "f5"))
+    net = FakeNet(rows, {})
+    _, check = start(net)  # origin f4: f5 is its right neighbour
+    assert net.judged == []  # nothing was compiled: the record answered
+    assert check["status"] == "waiting" and net.priority == ["f3"]  # f5 is neutral, f3 unknown: an agent is asked
+
+
+def test_a_record_whose_digest_is_stale_still_measures_the_c():
+    """The match was edited, re-split or re-imported since its record was written: the digest no longer matches, the
+    record is trusted for nothing, and the C is compiled — a passing compile attests the record again."""
+    rows = functions(9)
+    f5 = matched_with_record(rows[5], "f5", CW, "stale")
+    net = FakeNet(rows, {"f5": {CW[0]}})
+    _, check = start(net)
+    assert net.judged == [("f5", CW[0])]  # the C was compiled, the record trusted for nothing
+    assert json.loads(f5["meta"])["match_compiler_digest"] == match_compiler_digest(f5, "f5")  # and attested again
+    assert check["status"] == "waiting"  # f5 is neutral either way: a skip never confirms or refutes
+
+
+def test_a_record_confirmed_again_gets_its_digest_and_the_next_run_skips():
+    """A record from before the digests has nothing to speak with: the first run compiles and attests, and every
+    run after that skips. The store's records converge on skip coverage as the checks pass over them."""
+    rows = functions(9)
+    f5 = matched_with_record(rows[5], "f5", CW)
+    net = FakeNet(rows, {"f5": {CW[0]}})
+    start(net)
+    assert net.judged == [("f5", CW[0])]  # the first run compiled: the record named no digest yet
+    assert json.loads(f5["meta"])["match_compiler_digest"] == match_compiler_digest(f5, "f5")
+    asked = len(net.judged)
+    net.rangechecks.recheck("game", background=False)
+    assert len(net.judged) == asked  # the second run skips: the digest answers now
+
+
+def test_overlapping_checks_of_a_lane_share_one_pre_judge_pass(monkeypatch):
+    """Two checks of one compiler whose walks overlap measure their shared neighbours together: one pass over the
+    rows they both reach, not one check's worth of the same questions."""
+    rows = functions(9)
+    for i in (4, 5, 6):
+        rows[i].update(status="matched", matched_source=rows[i]["name"])
+    net = FakeNet(rows, {rows[i]["name"]: {CW[0]} for i in (4, 5, 6)})
+    net._update_cfg("game", lambda cfg: cfg.update(
+        suggestions=[{"id": 1, "status": "open", "ranges": [], "check": None},
+                     {"id": 2, "status": "open", "ranges": [], "check": None}],
+        range_checks=[_check(1, 1, rows[3]["vram"]), _check(2, 2, rows[7]["vram"])]))
+    passes = []
+    real = net.rangechecks._prejudge
+
+    def prejudge(proj, cfg, label, cmap, cluster, rws, at):
+        passes.append([c["id"] for c in cluster])
+        return real(proj, cfg, label, cmap, cluster, rws, at)
+    monkeypatch.setattr(net.rangechecks, "_prejudge", prejudge)
+    net.rangechecks.recheck("game", background=False)
+    assert passes == [[1, 2]]  # one lane, one batch: the checks' walks reach the same neighbours
+    assert [(n, t) for n, t in net.judged].count(("f5", CW[0])) == 1  # the shared neighbour was asked once
+
+
+def test_a_check_gating_a_byte_proven_suggestion_is_weighed_first(monkeypatch):
+    """A suggestion whose bytes are already proven needs its range check only to confirm the neighbourhood: it goes
+    to the front of the queue, ahead of checks that still wait on agents' matches."""
+    rows = functions(9)
+    net = FakeNet(rows, {})
+    net._update_cfg("game", lambda cfg: cfg.update(
+        suggestions=[{"id": 1, "status": "open", "ranges": [], "check": "matches the game byte for byte"},
+                     {"id": 2, "status": "open", "ranges": [], "check": None}],
+        range_checks=[_check(1, 2, rows[3]["vram"]), _check(2, 1, rows[5]["vram"])]))
+    order = []
+    real = net.rangechecks._weigh
+
+    def weigh(proj, c, *args, **kw):
+        order.append(c["id"])
+        return real(proj, c, *args, **kw)
+    monkeypatch.setattr(net.rangechecks, "_weigh", weigh)
+    net.rangechecks.recheck("game", background=False)
+    assert order == [2, 1]  # the proven suggestion's check was weighed first
+
+
+def test_a_judge_that_fails_leaves_the_lane_waiting(monkeypatch):
+    """A compile that dies mid-batch loses the lane's pass, not the run: every check of the batch waits with a
+    reason, and the next match weighs them again."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    rows = functions(9)
+    net = FakeNet(rows, {"f3": set()})  # f3 has C to try (an attempt's best source): the judge is asked
+    net._update_cfg("game", lambda cfg: cfg.update(
+        suggestions=[{"id": 1, "status": "open", "ranges": [], "check": None},
+                     {"id": 2, "status": "open", "ranges": [], "check": None}],
+        range_checks=[_check(1, 1, rows[4]["vram"]), _check(2, 2, rows[5]["vram"])]))
+    net._pool = ThreadPoolExecutor(2)
+
+    def boom(*args, **kw):
+        raise RuntimeError("the compiler is gone")
+    monkeypatch.setattr(net, "_judge_with", boom)
+    try:
+        net.rangechecks.recheck("game", background=False)
+    finally:
+        net._pool.shutdown(wait=True)
+    for c in net.cfg(net.proj)["range_checks"]:
+        assert c["status"] == "waiting" and c["said"].startswith("waiting: weighing it failed")
+
+
+def test_a_lane_is_pre_judged_through_the_pool_several_compiles_in_flight():
+    """The pool, not the check's own thread, measures a lane's neighbours: several compiles at once, the run
+    gathering the verdicts as they land."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    rows = functions(9)
+    for i in (5, 6):
+        rows[i].update(status="matched", matched_source=rows[i]["name"])
+    net = FakeNet(rows, {rows[i]["name"]: {CW[0]} for i in (5, 6)})
+    net._update_cfg("game", lambda cfg: cfg.update(
+        suggestions=[{"id": 1, "status": "open", "ranges": [], "check": None}],
+        range_checks=[_check(1, 1, rows[4]["vram"])]))
+    started, spans = [], []
+    real = net._judge_with
+
+    def judge(proj, fn, toolchain, flags, source):
+        started.append(threading.current_thread() != threading.main_thread())
+        began = time.monotonic()
+        time.sleep(0.1)  # wide enough that two compiles submitted together overlap
+        spans.append((began, time.monotonic()))
+        return real(proj, fn, toolchain, flags, source)
+    net._judge_with = judge
+    with ThreadPoolExecutor(2) as pool:
+        net._pool = pool
+        net.rangechecks.recheck("game", background=False)
+    assert started == [True, True]  # every compile ran off the check's own thread
+    first, second = spans
+    assert first[0] < second[1] and second[0] < first[1]  # the two compiles ran at the same time

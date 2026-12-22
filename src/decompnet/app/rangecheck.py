@@ -30,14 +30,16 @@ from __future__ import annotations
 import bisect
 import copy
 import hashlib
+import json
 import logging
 import threading
 import time
+from concurrent.futures import as_completed
 from dataclasses import dataclass
 
 from .. import compilermap
 from ..network import NetworkError
-from ..project import compiler_for
+from ..project import compiler_for, match_compiler_digest, match_compiler_of
 
 MIN_INSNS = 12  # a shorter function comes out the same from several compilers: it can't confirm or refute anything
 REACH = 3  # testable neighbours looked at on each side, beyond the suggested ranges
@@ -47,14 +49,20 @@ OPEN = ("checking", "waiting")  # a check's states while it can still change
 # (92 rechecks queued at once). Now a project's rechecks wait this long after the last request and run as one.
 RECHECK_DEBOUNCE_SECONDS = 2.0
 VERDICTS_KEPT = 4096  # judge verdicts remembered: the same C with the same compiler gives the same answer
+# same-compiler checks near each other are pre-judged together, this many compiles in flight at once: one lane's
+# neighbours are one verification pass, not a check's worth of them one after another
+PREJUDGE_CHUNK = 8
+CLUSTER_GAP_ROWS = 8  # functions between two same-lane checks that still make one batch (they share neighbours)
+PROOF = "matches the game byte for byte"  # a suggestion's check text when its bytes are already proven: it goes first
 # #260 review: only a check saved before this process started can say the app restarted. propose() saves a new check
 # as "checking" a moment before recheck() marks its project working, and normalise() must not catch it in between.
 PROCESS_STARTED = time.time()
 # What a check reads of every function, once per run. Never the assembly: GTA San Andreas's is 73 MB, and reading
 # every column (`SELECT *`) for each of the 62 checks was 14 of the 17 seconds.
 ROW_COLUMNS = "id, name, vram, size, n_insns, status"
-# what the judge needs, read only for the few neighbours a check gives a verdict
-JUDGE_COLUMNS = "id, project_id, name, unit, vram, rom_offset, size, n_insns, status, target, relocs, matched_source, best_source"
+# what the judge needs, read only for the few neighbours a check gives a verdict (meta: the match's compiler record,
+# which a matched neighbour's verdict reads instead of compiling — see _classify)
+JUDGE_COLUMNS = "id, project_id, name, unit, vram, rom_offset, size, n_insns, status, target, relocs, matched_source, best_source, meta"
 # why checks were dismissed when the suggested compiler's flags didn't count (RangeChecks.reopen)
 WRONG_QUIRK = "matches the game with today's compiler too"
 log = logging.getLogger("decompdecomp")
@@ -106,6 +114,7 @@ class RangeChecks:
         self._pending: dict[str, set] = {}  # slug -> ids of the checks to weigh again (None: every open one)
         self._draining: set[str] = set()  # projects with a run waiting or running
         self._verdicts: dict[tuple, bool] = {}  # see _judged
+        self._verdict_lock = threading.Lock()  # _verdicts is written from the pre-judge pool's threads too
 
     # ------------------------------------------------------------------ starting one
 
@@ -177,17 +186,39 @@ class RangeChecks:
 
     def _judged(self, proj, fn, label, source: str) -> bool:
         """The judge's verdict on C built with a compiler, remembered by the C's hash: a recheck after every match
-        asked the same questions again, two compiles for each neighbour. A new header version asks again."""
+        asked the same questions again, two compiles for each neighbour. A new header version asks again. Neighbours
+        of a lane's checks are judged from the pool's threads now, so the memo is guarded — the compile itself stays
+        outside the lock, or the pool's compiles would queue behind each other."""
         ctx = self.net._context(proj["id"], fn["unit"])
         # shortcut: a renamed symbol can change what C links to, and a remembered verdict doesn't see it until the
         # app restarts; key verdicts by the symbols' version too if a check ever goes wrong that way
         key = (fn["id"], fn["size"], label, hashlib.sha1(source.encode("utf-8", "replace")).hexdigest(),
                (ctx["unit"], ctx["version"]) if ctx else None)
-        if key not in self._verdicts:
-            if len(self._verdicts) >= VERDICTS_KEPT:
+        with self._verdict_lock:
+            if key in self._verdicts:
+                return self._verdicts[key]
+        verdict = self.net._judge_with(proj, fn, label[0], list(label[1]), source)[0]
+        with self._verdict_lock:
+            if len(self._verdicts) >= VERDICTS_KEPT and key not in self._verdicts:
                 self._verdicts.pop(next(iter(self._verdicts)))  # the oldest
-            self._verdicts[key] = self.net._judge_with(proj, fn, label[0], list(label[1]), source)[0]
-        return self._verdicts[key]
+            return self._verdicts.setdefault(key, verdict)
+
+    def _attest(self, fn, digest: str) -> None:
+        """A compile just proved this match reproduces its bytes with the compiler its record names: the record now
+        speaks for this content too, and the next check skips the compile. A read-modify-write of the digest alone:
+        it never creates a record, and one without a match_compiler stays without."""
+        with self.net.store.tx() as db:
+            row = db.execute("SELECT meta FROM functions WHERE id=? AND status='matched'", (fn["id"],)).fetchone()
+            if row is None:
+                return  # reopened while the judge ran: it isn't a match any more
+            try:
+                meta = json.loads(row["meta"]) if row["meta"] else {}
+            except ValueError:
+                meta = {}
+            if not meta.get("match_compiler") or meta.get("match_compiler_digest") == digest:
+                return
+            meta["match_compiler_digest"] = digest
+            db.execute("UPDATE functions SET meta=? WHERE id=?", (json.dumps(meta), fn["id"]))
 
     def _classify(self, proj, cfg, fn, label, cmap, survey: dict, source: str | None = None) -> str:
         """One function's verdict on "built by `label`" (see the module's docstring)."""
@@ -214,6 +245,23 @@ class RangeChecks:
             src = fn["matched_source"]
             if built == label:
                 return "neutral" if judge(other, src) else "confirmed"
+            record = match_compiler_of(fn) if "meta" in fn.keys() else None
+            if record is not None and (record["toolchain"], tuple(record.get("flags") or [])) == label:
+                # the match's own record names this compiler, and its digest says it still speaks for this exact C
+                # and these bytes (a record is only wrong after the fact — the match edited, re-split, re-imported
+                # since): the answer the compile would give is already stored, it matched the game with it. A
+                # stale or missing digest measures the C instead, and a passing compile attests the record again.
+                try:
+                    meta = json.loads(fn["meta"]) if fn["meta"] else {}
+                except ValueError:
+                    meta = {}
+                digest = match_compiler_digest(fn, src)
+                if meta.get("match_compiler_digest") == digest:
+                    return "neutral"
+                if judge(label, src):
+                    self._attest(fn, digest)
+                    return "neutral"
+                return "refuted"
             return "neutral" if judge(label, src) else "refuted"
         src = source or self.net._source_of(fn)
         if not src or not judge(label, src):
@@ -269,7 +317,8 @@ class RangeChecks:
 
     def _run(self, slug: str, wanted: set) -> None:
         """Weigh the wanted checks (None: every open one), reading every function's address and size, and the
-        compiler map, once for all of them."""
+        compiler map, once for all of them. The checks go in lanes: same-compiler checks near each other first
+        share one pre-judge pass, and a check gating an already byte-proven suggestion is weighed first."""
         with self._lock:
             proj = None
             checks: list[dict] = []
@@ -281,12 +330,25 @@ class RangeChecks:
                 rows = self._rows(proj)
                 at = {r["vram"]: i for i, r in enumerate(rows)}
                 cmap = self.net.compiler_map(proj)
-                for c in checks:
+                cfg = self.net.cfg(proj)
+                proofs = {s["id"] for s in cfg.get("suggestions", []) if PROOF in (s.get("check") or "")}
+                checks.sort(key=lambda c: c.get("suggestion") not in proofs)  # stable: proven suggestions first
+                for label, cluster in self._lanes(checks, rows, at):
                     try:
-                        self._weigh(proj, c, rows, at, cmap)
-                    except Exception:  # noqa: BLE001  #260: a check that failed waits, it doesn't say "checking"
-                        log.exception("range check #%s failed", c["id"])
-                        self._wait_stored(proj, c["id"], "waiting: weighing it failed; the next match tries again")
+                        pre = self._prejudge(proj, cfg, label, cmap, cluster, rows, at)
+                    except Exception:  # noqa: BLE001  the lane's batch failed: its checks wait, the run goes on
+                        log.exception("the pre-judge for %s %s failed", label[0], " ".join(label[1]))
+                        for c in cluster:
+                            self._wait_stored(proj, c["id"],
+                                              "waiting: weighing it failed; the next match tries again")
+                        continue
+                    for c in cluster:
+                        try:
+                            self._weigh(proj, c, rows, at, cmap, pre)
+                        except Exception:  # noqa: BLE001  #260: a check that failed waits, it doesn't say "checking"
+                            log.exception("range check #%s failed", c["id"])
+                            self._wait_stored(proj, c["id"],
+                                              "waiting: weighing it failed; the next match tries again")
             except Exception:  # noqa: BLE001  a check never stands between an agent and its work: it waits
                 log.exception("range check failed")
                 for c in checks:  # (#260: no check this run was to weigh stays "checking" with no work behind it)
@@ -295,8 +357,114 @@ class RangeChecks:
                     except Exception:  # noqa: BLE001  the run's own failure is the one to report
                         log.exception("range check #%s could not be marked waiting", c["id"])
 
-    def _weigh(self, proj, c: dict, rows: list, at: dict[int, int], cmap) -> None:
-        """One check, from its functions in address order (`at`: address -> index) and the compiler map."""
+    @staticmethod
+    def _origin_index(c: dict, rows: list, at: dict[int, int]) -> int | None:
+        """Where a check's walk starts: its origin function's row, or — a check with no function of its own (ranges
+        alone, or an audit) — the first function in the ranges, which stands for them."""
+        if c["origin"] in at:
+            return at[c["origin"]]
+        firsts = [i for a, b in c["spans"] if (i := bisect.bisect_left(rows, a, key=lambda r: r["vram"])) < len(rows)
+                  and rows[i]["vram"] < b]
+        return min(firsts) if firsts else None
+
+    @staticmethod
+    def _reach(rows: list, o: int, spans) -> list[int]:
+        """The row indices a check's walk from `o` visits: the ranges' rows and, beyond them, up to REACH testable
+        neighbours on each side (the walk's own stop, mirrored before the step is taken)."""
+        inside = lambda r: any(a <= r["vram"] < b for a, b in spans)  # noqa: E731
+        out = []
+        for rng in (range(o - 1, -1, -1), range(o + 1, len(rows))):
+            outside = 0
+            for i in rng:
+                r = rows[i]
+                if not inside(r):
+                    outside += (r["n_insns"] or 0) >= MIN_INSNS
+                    if outside > REACH:
+                        break
+                out.append(i)
+        return out
+
+    def _lanes(self, checks: list[dict], rows: list, at: dict[int, int]) -> list[tuple[tuple, list[dict]]]:
+        """Same-compiler checks near each other, first-seen order: their walks overlap, so one pre-judge pass
+        serves the batch instead of every check asking its neighbours the same question. Two checks of a lane are
+        one batch while fewer than CLUSTER_GAP_ROWS functions lie between their walks."""
+        lanes: dict[tuple, list[dict]] = {}
+        for c in checks:
+            lanes.setdefault((c["toolchain"], tuple(c["flags"])), []).append(c)
+        out = []
+        for label, group in lanes.items():
+            clusters: list[list] = []  # each: [lo, hi, checks] in row indices, the span its batch's walks cover
+            for c in group:
+                lo, hi = None, None
+                for a, b in c["spans"]:
+                    i, j = (bisect.bisect_left(rows, a, key=lambda r: r["vram"]),
+                            bisect.bisect_left(rows, b, key=lambda r: r["vram"]))
+                    lo = i if lo is None else min(lo, i)
+                    hi = j if hi is None else max(hi, j)
+                if (o := self._origin_index(c, rows, at)) is not None:
+                    lo = o if lo is None else min(lo, o)
+                    hi = o + 1 if hi is None else max(hi, o + 1)
+                lo, hi = (lo or 0) - REACH, (hi or 0) + REACH
+                for cluster in clusters:  # the checks' own order: what the queue sorted first weighs first
+                    if lo <= cluster[1] + CLUSTER_GAP_ROWS and hi + CLUSTER_GAP_ROWS >= cluster[0]:
+                        cluster[0], cluster[1] = min(cluster[0], lo), max(cluster[1], hi)
+                        cluster[2].append(c)
+                        break
+                else:
+                    clusters.append([lo, hi, [c]])
+            out.extend((label, cluster[2]) for cluster in clusters)
+        return out
+
+    def _prejudge(self, proj, cfg: dict, label: tuple, cmap, cluster: list[dict], rows: list,
+                  at: dict[int, int]) -> dict[str, str]:
+        """The lane's shared neighbours, classified once for the whole batch: every check the cluster holds walks
+        the same rows, so their verdicts are measured together and each check's own walk reads them from `pre`.
+        Only what a compile would answer goes through the judge — anything answered from stored evidence, a
+        give-up, or a function too short to tell anything, is left to the checks' own walks."""
+        survey = (cfg.get("compiler_survey") or {}).get("confirmed", {})
+        wanted: set[int] = set()
+        for c in cluster:
+            if (o := self._origin_index(c, rows, at)) is not None:
+                wanted.update(self._reach(rows, o, c["spans"]))
+        candidates = []
+        for i in sorted(wanted):
+            r = rows[i]
+            if (r["n_insns"] or 0) < MIN_INSNS:
+                continue  # neutral without a compile, in every check of the lane
+            key = str(r["vram"])
+            if all(c["evidence"].get(key) in ("confirmed", "refuted")
+                   or (c["evidence"].get(key) == "unknown" and key in c["given_up"]) for c in cluster):
+                continue  # every check answers it from its stored evidence: nothing to measure
+            if any(c["origin"] in at and at[c["origin"]] == i for c in cluster):
+                continue  # an origin is its own check's question, asked with the source that started the check
+            candidates.append(r)
+        if not candidates:
+            return {}
+
+        def job(r):
+            return str(r["vram"]), self._classify(proj, cfg, r, label, cmap, survey)
+
+        pool = getattr(self.net, "_pool", None)
+        if pool is None:  # a net without a pool (the tests'): one classify at a time
+            return dict(job(r) for r in candidates)
+        out: dict[str, str] = {}
+        for offset in range(0, len(candidates), PREJUDGE_CHUNK):
+            batch = candidates[offset:offset + PREJUDGE_CHUNK]
+            pending = [pool.submit(job, r) for r in batch]
+            try:
+                for future in as_completed(pending):
+                    key, verdict = future.result()
+                    out[key] = verdict
+            except BaseException:  # noqa: BLE001  the batch is lost: its checks wait, the run goes on
+                for future in pending:
+                    future.cancel()
+                raise
+        return out
+
+    def _weigh(self, proj, c: dict, rows: list, at: dict[int, int], cmap, pre: dict[str, str] | None = None) -> None:
+        """One check, from its functions in address order (`at`: address -> index) and the compiler map. `pre`:
+        verdicts the lane's pre-judge pass already measured for this check's neighbours (its own origin is its own
+        question, classified here with the source that started the check)."""
         cfg = self.net.cfg(proj)
         label = (c["toolchain"], tuple(c["flags"]))
         survey = (cfg.get("compiler_survey") or {}).get("confirmed", {})
@@ -304,22 +472,18 @@ class RangeChecks:
             self._wait(proj, c, "waiting: this project has no functions to test the range on yet")
             return
         inside = lambda r: any(a <= r["vram"] < b for a, b in c["spans"])  # noqa: E731
-        if c["origin"] in at:
-            o = at[c["origin"]]
-        else:  # no function of its own (ranges alone, or an audit): the first function in the ranges stands for them
-            firsts = [i for a, b in c["spans"] if (i := bisect.bisect_left(rows, a, key=lambda r: r["vram"])) < len(rows)
-                      and rows[i]["vram"] < b]
-            if not firsts:
-                self._wait(proj, c, "waiting: the suggested range no longer holds a function")
-                return
-            o = min(firsts)
+        o = self._origin_index(c, rows, at)
+        if o is None:
+            self._wait(proj, c, "waiting: the suggested range no longer holds a function")
+            return
         evidence = dict(c["evidence"])
+        pre = pre or {}
 
         def verdict(r) -> str:
             key = str(r["vram"])
             if evidence.get(key) in ("confirmed", "refuted"):
                 return evidence[key]
-            evidence[key] = self._classify(proj, cfg, r, label, cmap, survey)
+            evidence[key] = pre[key] if key in pre else self._classify(proj, cfg, r, label, cmap, survey)
             if evidence[key] == "unknown" and key in c["given_up"]:
                 return "neutral"  # an agent gave up on it: no evidence either way, the walk goes past it
             return evidence[key]

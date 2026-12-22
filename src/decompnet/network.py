@@ -22,8 +22,8 @@ from pathlib import Path
 from . import agents, scoring, toolchains
 from .compiler import compile_source
 from .elfobj import FunctionObj, Reloc, extract_function
-from .project import compiler_config, compiler_for, match_compiler_of
-from .store import Store, StoreBusy, TOUCH_LOCK_WAIT
+from .project import compiler_config, compiler_for, match_compiler_digest, match_compiler_of
+from .store import TOUCH_LOCK_WAIT, Store, StoreBusy
 
 SECONDS_PER_MINUTE = 60
 CLAIM_TTL = 30 * 60
@@ -1426,6 +1426,7 @@ class Network:
                     except ValueError:
                         meta = {}
                     meta["match_compiler"] = match_compiler
+                    meta["match_compiler_digest"] = match_compiler_digest(fn, source)
                     db.execute("UPDATE functions SET status='matched', matched_source=?, matched_agent_id=?, "
                                "matched_at=?, best_score=0, best_source=?, meta=? WHERE id=?",
                                (source, agent.id, now, source, json.dumps(meta), fn["id"]))
