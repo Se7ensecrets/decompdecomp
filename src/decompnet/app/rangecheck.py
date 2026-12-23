@@ -331,7 +331,10 @@ class RangeChecks:
                 at = {r["vram"]: i for i, r in enumerate(rows)}
                 cmap = self.net.compiler_map(proj)
                 cfg = self.net.cfg(proj)
-                proofs = {s["id"] for s in cfg.get("suggestions", []) if PROOF in (s.get("check") or "")}
+                # a suggestion's proof is a flag set when its byte-proof landed (`check` is prose the check-status
+                # writer overwrites); suggestions proven before the flag read it from the prose as they still can
+                proofs = {s["id"] for s in cfg.get("suggestions", [])
+                          if s.get("proof") or PROOF in (s.get("check") or "")}
                 checks.sort(key=lambda c: c.get("suggestion") not in proofs)  # stable: proven suggestions first
                 for label, cluster in self._lanes(checks, rows, at):
                     try:

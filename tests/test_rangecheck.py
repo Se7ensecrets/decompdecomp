@@ -548,6 +548,49 @@ def test_a_check_gating_a_byte_proven_suggestion_is_weighed_first(monkeypatch):
     assert order == [2, 1]  # the proven suggestion's check was weighed first
 
 
+def test_a_check_gating_a_flagged_proof_is_weighed_first_even_when_the_prose_is_gone(monkeypatch):
+    """The suggestion's check field is prose the check-status writer overwrites the moment its range check says
+    anything: the proof-first ordering reads the suggestion's proof flag, not the prose."""
+    rows = functions(9)
+    net = FakeNet(rows, {})
+    net._update_cfg("game", lambda cfg: cfg.update(
+        suggestions=[{"id": 1, "status": "open", "ranges": [], "check": "range check #2: waiting: f is next",
+                      "proof": True},
+                     {"id": 2, "status": "open", "ranges": [], "check": None}],
+        range_checks=[_check(1, 2, rows[3]["vram"]), _check(2, 1, rows[5]["vram"])]))
+    order = []
+    real = net.rangechecks._weigh
+
+    def weigh(proj, c, *args, **kw):
+        order.append(c["id"])
+        return real(proj, c, *args, **kw)
+    monkeypatch.setattr(net.rangechecks, "_weigh", weigh)
+    net.rangechecks.recheck("game", background=False)
+    assert order == [2, 1]  # the flagged suggestion's check was weighed first
+
+
+def test_a_byte_proof_is_recorded_on_the_suggestion_when_it_lands(tmp_path, monkeypatch):
+    """A suggestion whose own check says its C matches the game byte for byte carries a proof flag from that
+    moment: the flag survives the check-status writer's overwrites, the prose does not."""
+    from decompnet.app.engine import RomNetwork
+
+    from .test_loading import tiny_game
+
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    tiny_game(net)
+    a, _ = net.local_agent("agent-a")
+    monkeypatch.setattr(net, "auto_adjusts", lambda proj: False)
+    monkeypatch.setattr(net, "_check_compiler", lambda *args, **kw:
+                        "checked: func_0's C matches the game byte for byte with it")
+    said = net.suggest(a, "game", "the init thunks are CodeWarrior's", "mwcps2-3.0.1", function="func_0")
+    assert "matches the game" in said
+    s = net.cfg(net.project_row("game"))["suggestions"][-1]
+    assert s["proof"] is True and "matches the game byte for byte" in s["check"]
+    net._update_cfg("game", lambda cfg: cfg["suggestions"][-1].update(
+        check="range check #1: waiting: func_1 is next"))  # what a range check's status write leaves behind
+    assert net.cfg(net.project_row("game"))["suggestions"][-1]["proof"] is True
+
+
 def test_a_judge_that_fails_leaves_the_lane_waiting(monkeypatch):
     """A compile that dies mid-batch loses the lane's pass, not the run: every check of the batch waits with a
     reason, and the next match weighs them again."""

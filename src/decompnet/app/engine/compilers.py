@@ -16,6 +16,7 @@ from concurrent.futures import as_completed
 from ... import arch, compilermap, consoles, toolchains
 from ...network import Agent, NetworkError
 from ...project import compiler_for, match_compiler_digest, match_compiler_of
+from ..rangecheck import PROOF
 from .common import parse_ranges
 
 # Flag search (search_flags): the flags of each compiler family worth trying, at most MAX_FLAG_VARIANTS compiles
@@ -740,6 +741,10 @@ class CompilerMixin:
             same["agents"] = sorted({*same["agents"], agent.name})
             if check and (not same["check"] or "matches the game" in check):
                 same["check"] = check
+            if check and PROOF in check:
+                # the byte-proof never un-proves: `check` is prose the check-status writer overwrites, the flag is
+                # what the queue's proof-first ordering reads (rangecheck._run) for the suggestion's lifetime
+                same["proof"] = True
             found.append(same)
         found: list[dict] = []
         self._update_cfg(slug, change)
