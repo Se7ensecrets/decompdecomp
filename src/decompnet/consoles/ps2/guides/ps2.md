@@ -2,8 +2,14 @@
 
 CPU: the Emotion Engine (R5900), MIPS III-like with 128-bit registers.
 - `lq`/`sq` move 128 bits; the differ reads them as themselves (capstone would render their encodings as
-  `ext`/`ins` rows no compiler makes); MMI instructions (`pcpyld`, `paddw`, `pextlw`...) come from inlined
-  memcpy/memset or vector code.
+  `ext`/`ins` rows no compiler makes); MMI instructions (`pcpyld`, `paddw`, `pextlw`, `mult1`...) are the
+  game's vector work and its second-multiplier schedules: no C emits them — write the C around them and emit
+  each with GNU inline asm, the instruction text the diff shows (`asm("mult1 %0, %1, %2" : "=d"(d) : "d"(s),
+  "d"(t))`, or a run of them in one `asm volatile`); the toolchain's assembler assembles them, and the brief
+  says so when a function's code has them.
+- A function whose bytes return a value in `$v0` takes that value's type for its own (`void *f(...)`,
+  `s32 f(...)`): CodeWarrior rejects `return (void *)x;` from a `void` function (GCC only warns); the match
+  is the bytes, and they carry the value.
 - `mult rd, rs, rt` (three operands) and `madd` exist; `mflo` still appears.
 - The FPU is single precision only: `double` arithmetic becomes calls (`__adddf3`, `__muldf3`): if you
   see those, a double was involved (or a literal without `f`).

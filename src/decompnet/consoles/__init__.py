@@ -593,6 +593,12 @@ class Console:
         reason = arch.get(self.arch).asm_reason
         return reason(code, self.big_endian, cpu=self.cpu_variant) if reason else None
 
+    def mmi_note(self, code: bytes) -> str | None:
+        """The brief's note when the code uses its processor's vector instructions no C makes (the PS2's MMI):
+        what they are and the inline-asm path to them. A processor with no such space says None."""
+        hook = arch.get(self.arch).mmi_note
+        return hook(code, self.big_endian) if hook else None
+
     def is_padding(self, code: bytes, fn=None) -> bool:
         """Whether `code` is all this processor's alignment padding (its nop/filler), so a function trimmed
         down to it is nothing to match. The reader is chosen by the function's mode (GBA: ARM vs Thumb), so

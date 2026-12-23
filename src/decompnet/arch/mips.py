@@ -89,6 +89,42 @@ R5900 = "r5900"  # Console.cpu_variant of the PS2's Emotion Engine: its 16-byte 
 # MIPS several of these are ordinary compiled code (daddiu, ld, sd), so they only mean the VFPU on an Allegrex.
 VFPU_OPCODES = frozenset({COP2, 0x18, 0x19, 0x1B, 0x32, 0x34, 0x35, 0x36, 0x37, 0x3A, 0x3C, 0x3D, 0x3E, 0x3F})
 SPECIAL3, EXT, INS, BSHFL = 0x1F, 0x00, 0x04, 0x20  # the Allegrex's ext, ins, seb/seh/wsbh/bitrev (the EE's sq)
+SPECIAL2 = 0x1C  # the EE's MMI space (its vector ops and second-multiplier ops); MIPS32r2's madd/mul live here too
+# the SPECIAL2 functs a compiler emits (madd, maddu, mul, msub); every other 0x1C word is MMI. This game's matched
+# code has none of the space at all: the compilers in use schedule multiplies through SPECIAL's mult (funct 0x18).
+COMPILER_SPECIAL2 = frozenset({0x00, 0x01, 0x02, 0x04})
+# REGIMM's selectors above every real branch (its branches are 0x00-0x13): the EE's mtsab/mfsab and kin
+MMI_SA_SELECTORS = frozenset(range(0x18, 0x20))
+
+
+def mmi_note(code: bytes, big_endian: bool) -> str | None:
+    """The brief's note when `code` uses the Emotion Engine's MMI — the vector ops (paddh, pcpyld, qfsrv, pnor...)
+    and the second-multiplier ops (mult1, div1...): no C emits them (the game's compiler scheduled its vector work
+    onto the EE's second pipes), so the machine draft has nothing where they go and a plain C leaves every one
+    missing. The differ reads them exactly as they are, and the ee-gcc toolchains' assembler assembles them: the
+    path is the surrounding C with GNU inline asm for the rows."""
+    order = "big" if big_endian else "little"
+    words = [int.from_bytes(code[at:at + 4], order) for at in range(0, len(code) - 3, 4)]
+    if not any((w := word) >> OPCODE_SHIFT == SPECIAL2 and w & FUNCT_BITS not in COMPILER_SPECIAL2
+               or w >> OPCODE_SHIFT == REGIMM and (w >> RT_SHIFT) & REGISTER_BITS in MMI_SA_SELECTORS
+               for word in words):
+        return None
+    import rabbitizer
+
+    found = []
+    for w in words:
+        if w >> OPCODE_SHIFT == SPECIAL2 and w & FUNCT_BITS not in COMPILER_SPECIAL2 \
+                or w >> OPCODE_SHIFT == REGIMM and (w >> RT_SHIFT) & REGISTER_BITS in MMI_SA_SELECTORS:
+            name = rabbitizer.Instruction(w, 0, rabbitizer.InstrCategory.R5900).disassemble().split(" ")[0]
+            if name not in found:
+                found.append(name)
+    said = ", ".join(found[:8]) + (f", and {len(found) - 8} more" if len(found) > 8 else "")
+    return (f"they are Emotion Engine MMI: {said}. No C emits them — the game's compiler scheduled its vector work "
+            f"onto the EE's second pipes — so the machine draft has nothing where they go and a plain C leaves every "
+            f"one missing. The differ reads them exactly as they are, and this project's assembler assembles them: "
+            f"write the C around them and emit each with GNU inline asm, the instruction text the diff shows — "
+            f"asm(\"mult1 %0, %1, %2\" : \"=d\"(d) : \"d\"(s), \"d\"(t)) — or a run of them in one asm volatile. "
+            f"The match is the bytes: an asm row the diff shows identical is matched.")
 
 
 def allegrex_lines(code: bytes, big_endian: bool) -> list[tuple[int, str, str]]:

@@ -51,13 +51,16 @@ class Arch:
     # whether this code's last instruction has a delay slot, so the next word belongs to the function (MIPS):
     # (code, big_endian) -> bool. Architectures without delay slots leave it None.
     ends_in_delay_branch: Callable[[bytes, bool], bool] | None = None
+    # the brief's note when the code uses its processor's vector instructions no C makes (the PS2's MMI):
+    # (code, big_endian) -> the note, or None. Architectures without such a space leave it None.
+    mmi_note: Callable[[bytes, bool], str | None] | None = None
 
 
 ARCHES = [
     Arch("mips", "MIPS", mips.CAPSTONE, mips.RELOC_MASKS, mips.asm_reason, True,
          frozenset({COMPILER_MAP, CLASSES, BOUNDARIES, STRUCTS}), mips_fields.read_facts,
          variants={mips.ALLEGREX: mips.allegrex_lines, mips.R5900: mips.r5900_lines}, is_padding=mips.is_padding,
-         ends_in_delay_branch=mips.ends_in_delay_branch),
+         ends_in_delay_branch=mips.ends_in_delay_branch, mmi_note=mips.mmi_note),
     Arch("ppc", "PowerPC", ppc.CAPSTONE, ppc.RELOC_MASKS, ppc.asm_reason, is_padding=ppc.is_padding),
     Arch("ppc64", "PowerPC64", ppc64.CAPSTONE, ppc64.RELOC_MASKS, ppc64.asm_reason, features=frozenset({BOUNDARIES}), is_padding=ppc.is_padding),
     Arch("x86", "x86", x86.CAPSTONE, x86.RELOC_MASKS, features=frozenset({CLASSES, STRUCTS}),

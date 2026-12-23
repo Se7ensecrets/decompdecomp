@@ -89,7 +89,7 @@ class BriefMixin:
     def _asm_text(self, fn, proj) -> str:
         if not self.is_rom(proj):
             return super()._asm_text(fn, proj)
-        return self.rename_tokens(proj, fn["asm"])
+        return self.rename_tokens(proj, fn["asm"] or "")
 
     def _header_index(self, project_id: int, ctx, for_m2c: bool = True) -> seeds.HeaderIndex:
         """The declarations of a header version, read once: as m2c reads them (C only), or all of them (the brief's,
@@ -410,9 +410,12 @@ class BriefMixin:
         syms = self.symbols(proj["id"])
         x = self.xrefs(proj)
         segment = fn["unit"] in {s.get("name") for s in self.cfg(proj).get("segments", [])}  # else its source file
-        lines = ["", "### Where it lives",
-                 f"address 0x{fn['vram']:08X}, ROM offset 0x{fn['rom_offset']:X}, "
-                 f"{'segment' if segment else 'source file'} {fn['unit']}"]
+        lines = []
+        if fn["target"] and (mmi := self.console(proj).mmi_note(fn["target"])):
+            lines += ["", "### Vector instructions in this function", mmi]
+        lines += ["", "### Where it lives",
+                  f"address 0x{fn['vram']:08X}, ROM offset 0x{fn['rom_offset']:X}, "
+                  f"{'segment' if segment else 'source file'} {fn['unit']}"]
         calls = sorted(x["calls"].get(fn["vram"], ()))
         callers = sorted(x["called_by"].get(fn["vram"], ()))
         if calls:
